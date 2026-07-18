@@ -3,6 +3,7 @@
 .venv/
 venv/
 
+test_db/
 chroma_db_mvp/
 chroma_db_production/
 
