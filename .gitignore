@@ -1,0 +1,15 @@
+.env
+
+.venv/
+venv/
+
+chroma_db_mvp/
+chroma_db_production/
+
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+
+*.log
+.DS_Store
