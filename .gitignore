@@ -6,6 +6,8 @@ venv/
 test_db/
 chroma_db_mvp/
 chroma_db_production/
+chroma_db_legal_advanced/
+legal_docs/
 
 __pycache__/
 *.py[cod]
@@ -14,3 +16,4 @@ __pycache__/
 
 *.log
 .DS_Store
+*.old

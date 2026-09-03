@@ -1,55 +1,192 @@
 import os
+import re
+import anydoc
+import torch
+from pathlib import Path
 from dotenv import load_dotenv
 from langchain_core.documents import Document
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Chroma
+from langchain_chroma import Chroma
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-# Загружаем токен
 load_dotenv()
 os.environ["HF_TOKEN"] = os.getenv("HF_TOKEN", "")
 
-print("🚀 Запуск процесса индексации базы знаний...")
+print("Запуск гибридной индексации...")
 
-# 1. Имитация загрузки документа (в будущем здесь будет PyPDFLoader для реальных PDF)
-sample_text = """
-Федеральный закон от 27.07.2006 № 152-ФЗ «О персональных данных».
-Статья 5. Принципы обработки персональных данных.
-1. Обработка персональных данных должна осуществляться на законной и справедливой основе.
-2. Обработка персональных данных должна ограничиваться достижением конкретных, заранее определенных и законных целей. Не допускается объединение баз данных, содержащих персональные данные, обработка которых осуществляется в целях, несовместимых между собой.
+DOCS_DIR = "./legal_docs"
+os.makedirs(DOCS_DIR, exist_ok=True)
 
-Статья 19. Меры по обеспечению безопасности персональных данных.
-1. Оператор при обработке персональных данных обязан принимать необходимые правовые, организационные и технические меры для защиты персональных данных от неправомерного или случайного доступа к ним, уничтожения, изменения, блокирования, копирования, предоставления, распространения персональных данных.
-"""
+files = list(Path(DOCS_DIR).glob("*"))
+if not files:
+    print(f"Папка {DOCS_DIR} пуста. Положите туда файлы (.pdf, .doc, .docx, .rtf и т.д.)")
+    exit(1)
 
-with open("test_fz152.txt", "w", encoding="utf-8") as f:
-    f.write(sample_text)
 
-with open("test_fz152.txt", "r", encoding="utf-8") as f:
-    raw_text = f.read()
+def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200) -> list[str]:
+    """
+    Рекурсивный чанкер, заточенный под юридические тексты.
+    Приоритет разрыва: Заголовки -> Абзацы -> Строки -> Предложения -> Списки -> Слова.
+    """
+    # Сначала режем по заголовкам (Статья, Глава, Раздел, #)
+    header_pattern = r'(?m)(?=^#{1,6}\s|^Статья\s+|^Глава\s+|^Раздел\s+)'
+    initial_chunks = re.split(header_pattern, text)
+    
+    final_chunks = []
+    
+    # Сепараторы для рекурсивного дробления (от самого крупного к мелкому)
+    separators = [
+        "\n\n", # Абзацы
+        "\n",   # Переносы строк
+        ". ",   # Конец предложения
+        "; ",   # Точка с запятой (часто в законах разделяет пункты)
+        ", ",   # Запятая
+        " "     # Пробел
+    ]
+    
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=max_chars,
+        chunk_overlap=overlap,
+        length_function=len,
+        separators=separators
+    )
+    
+    for chunk in initial_chunks:
+        chunk = chunk.strip()
+        if len(chunk) < 100:
+            continue
+            
+        if len(chunk) <= max_chars:
+            final_chunks.append(chunk)
+        else:
+            # Если чанк огромный, рекурсивно режем его по сепараторам
+            sub_chunks = splitter.split_text(chunk)
+            final_chunks.extend(sub_chunks)
+            
+    return final_chunks
 
-# 2. Разбиение на фрагменты
-text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=600,
-    chunk_overlap=100,
-    separators=["\n\n", "\n", ". ", " ", ""]
-)
-texts = text_splitter.split_text(raw_text)
-# Добавляем метаданные, чтобы потом знать, откуда взят текст
-documents = [Document(page_content=t, metadata={"source": "ФЗ-152"}) for t in texts]
-print(f"✅ Текст разбит на {len(documents)} фрагментов.")
+# Конвертация файлов через anydoc
+print("\nЭтап 1: Конвертация документов в Markdown...")
+all_md_texts = []
 
-# 3. Векторизация и сохранение
-print("🧠 Векторизация и сохранение в ChromaDB...")
+for file_path in files:
+    file_name = file_path.name
+    file_ext = file_path.suffix.lower()
+    
+    # Пропускаем уже готовые текстовые форматы, обрабатываем их вручную
+    if file_ext in [".txt", ".md"]:
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                md_text = f"# {file_name}\n\n" + f.read()
+            md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+            if len(md_text) > 100:
+                print(f" Прочитан текстовый файл: {file_name}")
+                all_md_texts.append((file_name, md_text))
+        except Exception as e:
+            print(f" Ошибка чтения {file_name}: {e}")
+        continue
+
+    print(f" Конвертация: {file_name} ...", end=" ")
+    
+    try:
+        # Основная попытка конвертации
+        md_text = anydoc.to_markdown(str(file_path))
+        
+        md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+        if len(md_text) > 100:
+            print(" Успешно")
+            all_md_texts.append((file_name, md_text))
+        else:
+            print(" Пустой или слишком короткий результат")
+            
+    except anydoc.NeedsOcrError:
+        print("\n    Обнаружены сканы. Пробуем OCR через Firecrawl...", end=" ")
+        try:
+            md_text = anydoc.to_markdown(str(file_path), ocr="hosted")
+            md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+            if len(md_text) > 100:
+                print(" Успешно (с OCR)")
+                all_md_texts.append((file_name, md_text))
+            else:
+                print(" Пустой результат после OCR")
+        except anydoc.ConvertError as ocr_err:
+            print(f" Ошибка OCR: {ocr_err}")
+            
+    except anydoc.MalformedError as e:
+        if "wrong magic number" in str(e) or "OLE2" in str(e):
+            print("\n    Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
+            try:
+                from bs4 import BeautifulSoup
+                with open(file_path, "r", encoding="utf-8") as f:
+                    html_content = f.read()
+                
+                # Очищаем HTML от тегов, оставляя только текст с переносами строк
+                soup = BeautifulSoup(html_content, "html.parser")
+                
+                # Извлекаем текст, добавляя заголовок с именем файла для контекста
+                md_text = f"# {file_name}\n\n" + soup.get_text(separator="\n", strip=True)
+                md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+                
+                if len(md_text) > 100:
+                    print(" Успешно (через BeautifulSoup)")
+                    all_md_texts.append((file_name, md_text))
+                else:
+                    print(" Извлечён пустой текст")
+            except Exception as html_err:
+                print(f" Ошибка парсинга HTML: {html_err}")
+        else:
+            print(f" Пропущено (Malformed): {e}")
+            
+    except anydoc.ConvertError as e:
+        print(f" Пропущено ({type(e).__name__}): {e}")
+    except Exception as e:
+        print(f" Критическая ошибка: {e}")
+
+if not all_md_texts:
+    print("\n Не удалось сконвертировать ни одного файла. Завершение.")
+    exit(1)
+
+# 3 Чанкинг подготовленных markdown
+print("\nЭтап 2: Гибридный чанкинг...")
+all_documents = []
+
+for file_name, md_text in all_md_texts:
+    chunks = legal_recursive_chunker(md_text, max_chars=4000, overlap=200)
+    
+    for i, chunk in enumerate(chunks):
+        all_documents.append(Document(
+            page_content=chunk,
+            metadata={
+                "source": file_name,
+                "chunk_id": i
+            }
+        ))
+
+print(f" Всего создано {len(all_documents)} безопасных чанков.")
+
+# 4 Векторизация и сохранение в БД
+print("\nЭтап 3: Векторизация (BGE-M3)...")
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+    print("    Кэш видеопамяти очищен.")
+
 embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-    model_kwargs={'device': 'cpu'}
+    model_name="BAAI/bge-m3",
+    model_kwargs={'device': 'cuda'}, # Используем GPU для скорости
+    encode_kwargs={
+        'normalize_embeddings': True,
+        'batch_size': 8 # Безопасный размер батча против OOM
+    }
 )
 
-# persist_directory указывает, где физически хранить базу на диске
+print(" Сохранение в ChromaDB...")
 db = Chroma.from_documents(
-    documents=documents,
+    documents=all_documents,
     embedding=embeddings,
-    persist_directory="./chroma_db_production"
+    persist_directory="./chroma_db_legal_advanced"
 )
-print("✅ База знаний успешно сохранена в папку ./chroma_db_production")
+
+print(f"\n ИНДЕКСАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
+print(f"   Обработано файлов: {len(all_md_texts)}")
+print(f"   Создано чанков: {len(all_documents)}")
+print(f"   База сохранена в: ./chroma_db_legal_advanced")
