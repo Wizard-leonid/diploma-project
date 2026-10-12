@@ -8,11 +8,21 @@ from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+import pymupdf
+import numpy as np
+import cv2
+import easyocr
 
 load_dotenv()
 os.environ["HF_TOKEN"] = os.getenv("HF_TOKEN", "")
 
 print("Запуск гибридной индексации...")
+
+print("Инициализация локального OCR (EasyOCR на PyTorch)...")
+# PyTorch сам найдёт CUDA, если она есть, и переключится на CPU, если нет
+# gpu=True включает аппаратное ускорение
+ocr_reader = easyocr.Reader(['ru'], gpu=True)
+print("   OCR готов. PyTorch сам выберет GPU или CPU.")
 
 DOCS_DIR = "./legal_docs"
 os.makedirs(DOCS_DIR, exist_ok=True)
@@ -98,20 +108,47 @@ for file_path in files:
             all_md_texts.append((file_name, md_text))
         else:
             print(" Пустой или слишком короткий результат")
-            
+
     except anydoc.NeedsOcrError:
-        print("\n    Обнаружены сканы. Пробуем OCR через Firecrawl...", end=" ")
+        print(f"\n   Обнаружены сканы. Запускаю EasyOCR...", end=" ")
         try:
-            md_text = anydoc.to_markdown(str(file_path), ocr="hosted")
+            doc = pymupdf.open(str(file_path))
+            full_text = []
+
+            for page_num in range(len(doc)):
+                page = doc[page_num]
+                # Рендерим страницу в изображение (масштаб 2x для качества)
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+
+                img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+
+                # EasyOCR требует 3 канала (RGB). Конвертируем, если их 4 (RGBA) или 1 (Grayscale)
+                if pix.n == 4:
+                    img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
+                elif pix.n == 1:
+                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+
+                # Распознаем текст
+                result = ocr_reader.readtext(img)
+
+                if result:
+                    # Собираем только распознанный текст
+                    page_text = " ".join([res[1] for res in result])
+                    full_text.append(f"--- Страница {page_num + 1} ---\n{page_text}")
+
+            doc.close()
+            md_text = "\n\n".join(full_text)
             md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+
             if len(md_text) > 100:
-                print(" Успешно (с OCR)")
+                print(" Успешно (EasyOCR)")
                 all_md_texts.append((file_name, md_text))
             else:
-                print(" Пустой результат после OCR")
-        except anydoc.ConvertError as ocr_err:
-            print(f" Ошибка OCR: {ocr_err}")
-            
+                print(" Пустой результат")
+
+        except Exception as local_ocr_err:
+            print(f" Ошибка OCR: {local_ocr_err}")
+
     except anydoc.MalformedError as e:
         if "wrong magic number" in str(e) or "OLE2" in str(e):
             print("\n    Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
