@@ -9,6 +9,11 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from sentence_transformers import CrossEncoder
 from rapidfuzz import fuzz, process
+import json
+import hashlib
+from datetime import datetime
+from pathlib import Path
+import streamlit.components.v1 as components
 
 load_dotenv()
 
@@ -71,7 +76,7 @@ def load_models():
         openai_api_base=llm_base_url,
         model_name="qwen",
         temperature=0.1,
-        max_tokens=2048
+        max_tokens=3000
     )
 
     status_placeholder.success("✅ Модели загружены")
@@ -83,38 +88,172 @@ if llm is None:
     st.error("⚠️ Не удалось подключиться к LLM-серверу")
     st.stop()
 
+# Настройка логирования
+def get_client_ip():
+    """Получает IP клиента"""
+    try:
+        if hasattr(st, 'context') and hasattr(st.context, 'headers'):
+            # Получаем IP из заголовков (если за прокси)
+            forwarded_for = st.context.headers.get('x-forwarded-for', '')
+            if forwarded_for:
+                return forwarded_for.split(',')[0].strip()
+
+            # Или прямой IP
+            return st.context.headers.get('remote-addr', 'unknown')
+    except:
+        pass
+
+    # Fallback: используем хэш session_id как идентификатор
+    return hashlib.md5(str(st.session_state).encode()).hexdigest()[:8]
+
+# Получаем IP при первом запуске
+if "client_ip" not in st.session_state:
+    st.session_state.client_ip = get_client_ip()
+
+LOG_DIR = Path("./logs")
+LOG_DIR.mkdir(exist_ok=True)
+
+def get_session_log_file():
+    """Возвращает путь к файлу лога для текущей сессии (IP + session_id)"""
+    # Получаем IP
+    client_ip = st.session_state.get("client_ip", "unknown")
+
+    # Получаем session_id из Streamlit (уникален для каждого браузера)
+    # Streamlit генерирует его автоматически
+    session_id = st.session_state.get("_session_id", "unknown")
+
+    # Создаём уникальный идентификатор: IP + session_id
+    unique_id = f"{client_ip}_{session_id}"
+
+    # Хэшируем для безопасности (не храним IP в открытом виде)
+    hashed_id = hashlib.sha256(unique_id.encode()).hexdigest()[:16]
+
+    # Формат: logs/{hashed_id}.json
+    return LOG_DIR / f"session_{hashed_id}.json"
+
+def init_log_file():
+    """Инициализирует файл лога для сессии"""
+    log_file = get_session_log_file()
+
+    if not log_file.exists():
+        with open(log_file, 'w', encoding='utf-8') as f:
+            json.dump({
+                "session_hash": log_file.stem.replace("session_", ""),
+                "client_ip": st.session_state.get("client_ip", "unknown"),
+                "started_at": datetime.now().isoformat(),
+                "interactions": []
+            }, f, ensure_ascii=False, indent=2)
+
+    return log_file
+
+def log_interaction(data: dict):
+    """Добавляет взаимодействие в файл сессии"""
+    try:
+        log_file = get_session_log_file()
+
+        # Читаем существующий лог
+        if log_file.exists():
+            with open(log_file, 'r', encoding='utf-8') as f:
+                log_data = json.load(f)
+        else:
+            log_data = {
+                "session_hash": log_file.stem.replace("session_", ""),
+                "client_ip": st.session_state.get("client_ip", "unknown"),
+                "started_at": datetime.now().isoformat(),
+                "interactions": []
+            }
+
+        # Добавляем метаданные
+        data['timestamp'] = datetime.now().isoformat()
+        data['turn_number'] = len(log_data['interactions']) + 1
+
+        log_data['interactions'].append(data)
+
+        # Записываем обратно
+        with open(log_file, 'w', encoding='utf-8') as f:
+            json.dump(log_data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Ошибка логирования: {e}")
+
+# Инициализируем при запуске
+LOG_FILE = init_log_file()
+
+# История из логов
+def load_history_from_logs(max_messages=5):
+    """Загружает историю из последнего лога сессии"""
+    log_file = get_session_log_file()
+
+    if not log_file.exists():
+        return "История пуста"
+
+    try:
+        with open(log_file, 'r', encoding='utf-8') as f:
+            log_data = json.load(f)
+
+        interactions = log_data.get('interactions', [])
+
+        # Берём последние N взаимодействий
+        recent = interactions[-max_messages:]
+
+        # Форматируем компактно (обрезаем длинные ответы)
+        history_lines = []
+        for interaction in recent:
+            question = interaction.get('user_question', '')
+            answer = interaction.get('assistant_response', '')
+
+            # Обрезаем ответ до 300 символов для экономии токенов
+            answer_short = answer[:300] + "..." if len(answer) > 300 else answer
+
+            history_lines.append(f"Пользователь: {question}")
+            history_lines.append(f"Ассистент: {answer_short}")
+
+        return "\n".join(history_lines) if history_lines else "История пуста"
+    except Exception as e:
+        return "История пуста"
+
 # Промты
-PROMPT_HARD = ChatPromptTemplate.from_template("""Ты — СТРОГИЙ консультант по информационной безопасности. Ты работаешь ТОЛЬКО с предоставленным контекстом.
+PROMPT_HARD = ChatPromptTemplate.from_template("""Ты — СТРОГИЙ консультант по информационной безопасности.
 
-КРИТИЧЕСКИЕ ПРАВИЛА:
-1. Анализируй КОНТЕКСТ ниже. Если в нём есть ответ — отвечай ТОЛЬКО на его основе.
-2. Если в контексте НЕТ ответа на вопрос — напиши ТОЛЬКО эту фразу: "В предоставленной нормативной базе нет информации."
-3. ЗАПРЕЩЕНО использовать свои знания, даже если ты знаешь ответ.
-4. ЗАПРЕЩЕНО писать "но вот что мне известно из общих знаний".
-5. ЗАПРЕЩЕНО дополнять контекст своими сведениями.
-6. Отвечай кратко, без рассуждений и тегов <think>.
+ПРЕДЫДУЩИЙ КОНТЕКСТ ДИАЛОГА:
+{history}
 
-КОНТЕКСТ:
+ПОСЛЕДНИЙ ОБСУЖДАЕМЫЙ ДОКУМЕНТ: {last_document}
+
+КОНТЕКСТ (нормативные документы):
 {context}
 
 ВОПРОС: {question}
 
-ОТВЕТ (только из контекста или фраза об отсутствии информации):""")
+КРИТИЧЕСКИЕ ПРАВИЛА:
+1. Если вопрос ссылается на "него", "этот документ", "закон" — используй ПОСЛЕДНИЙ ОБСУЖДАЕМЫЙ ДОКУМЕНТ.
+2. Анализируй КОНТЕКСТ. Если в нём есть ответ — отвечай ТОЛЬКО на его основе.
+3. Если ответа нет — напиши: "В предоставленной нормативной базе нет информации."
+4. ЗАПРЕЩЕНО использовать свои знания.
+5. Отвечай кратко, без тегов <think>.
+6. Если приводишь список, каждый пункт должен быть отделён пустой строкой. После последнего пункта списка обязательно поставь разрыв перед продолжением текста.
 
-PROMPT_DEFAULT = ChatPromptTemplate.from_template("""Ты — эксперт по информационной безопасности. Твоя задача — дать точный ответ на основе КОНТЕКСТА.
+ОТВЕТ:""")
 
-КОНТЕКСТ:
+PROMPT_DEFAULT = ChatPromptTemplate.from_template("""Ты — консультант по информационной безопасности.
+
+ПРЕДЫДУЩИЙ КОНТЕКСТ ДИАЛОГА:
+{history}
+
+ПОСЛЕДНИЙ ОБСУЖДАЕМЫЙ ДОКУМЕНТ: {last_document}
+
+КОНТЕКСТ (нормативные документы):
 {context}
 
 ВОПРОС: {question}
 
 ИНСТРУКЦИЯ:
-1. Внимательно проанализируй КОНТЕКСТ выше.
-2. Если в контексте есть информация для ответа — используй её и ссылайся на конкретные документы (название, статью, пункт).
-3. Если информации недостаточно, но есть смежные сведения — дай ответ на их основе, но честно укажи, что это не полный ответ.
-4. Если в контексте СОВСЕМ нет информации — напиши: "В предоставленной нормативной базе нет информации по этому вопросу." Потом можешь ответить своими общими знаниями, указав, что информация может быть устаревшей или недостоверной.
+1. Если вопрос ссылается на "него", "этот документ" — используй ПОСЛЕДНИЙ ОБСУЖДАЕМЫЙ ДОКУМЕНТ.
+2. Используй КОНТЕКСТ для ответа.
+3. Если информации недостаточно — напиши: "В предоставленной нормативной базе я не нашёл информацию, но вот что мне известно из общих знаний:" и дай ответ.
+4. Уточни, что общие знания могут отличаться от актуальных норм в самом конце отдельной строкой.
+5. Если приводишь список, каждый пункт должен быть отделён пустой строкой. После последнего пункта списка обязательно поставь разрыв перед продолжением текста.
 
-ОТВЕТ (подробно, с ссылками на документы):""")
+ОТВЕТ:""")
 
 def find_doc_by_numbers(question, available_docs):
     """Многоуровневый поиск документа по числам с контекстным анализом"""
@@ -203,7 +342,6 @@ def find_doc_by_numbers(question, available_docs):
 
     return None
 
-
 def find_doc_by_agent(question, available_docs, llm):
     """Поиск документа через LLM-агента (как дополнение к числовому поиску)"""
     agent_prompt = ChatPromptTemplate.from_template("""Ты ищешь документ в базе. Верни ТОЧНОЕ название документа из списка, о котором спрашивает пользователь.
@@ -266,6 +404,16 @@ def find_best_matching_doc(question, available_docs, llm):
     return None
 
 # Вспомогательные функции
+def format_history(messages, max_messages=6):
+    recent = messages[-max_messages:] if len(messages) > max_messages else messages
+    history_lines = []
+    for msg in recent:
+        if msg["role"] == "user":
+            history_lines.append(f"Пользователь: {msg['content']}")
+        elif msg["role"] == "assistant":
+            history_lines.append(f"Ассистент: {msg['content'][:200]}...")  # Обрезаем длинные ответы
+    return "\n".join(history_lines) if history_lines else "Диалог начинается"
+
 def format_docs(docs, max_chars=12000):
     """Форматирует документы с жёстким ограничением размера"""
     if not docs: return "Контекст не найден."
@@ -297,6 +445,21 @@ def format_docs(docs, max_chars=12000):
             break
     return "\n\n".join(safe_docs)
 
+def clean_think_tags(text):
+    """Удаляет теги <think>...</think> и всё между ними"""
+    import re
+
+    # Ищем все теги <think> и удаляем их вместе с содержимым
+    cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+
+    # Убираем лишние переносы строк
+    cleaned = re.sub(r'\n\s*\n', '\n', cleaned).strip()
+
+    # Убираем префикс "Ответ:" если есть
+    if cleaned.startswith("Ответ:"):
+        cleaned = cleaned[len("Ответ:"):].strip()
+
+    return cleaned
 
 def get_full_document_chunks(source_name, query, embeddings, top_k=15):
     """Загружает чанки документа и отбирает самые релевантные вопросу"""
@@ -355,14 +518,16 @@ def rerank_docs(docs, query, reranker_model, top_k=2):
     return [doc for doc, score in scored_docs[:top_k]]
 
 # Цепочка улучшения запроса
-query_rewrite_prompt = ChatPromptTemplate.from_template("""Ты — помощник для поиска по юридическим документам. Преобразуй вопрос пользователя в ПОИСКОВЫЙ ЗАПРОС.
+query_rewrite_prompt = ChatPromptTemplate.from_template("""Ты — помощник для поиска по юридическим документам. Преобразуй вопрос пользователя в ПОИСКОВЫЙ ЗАПРОС, согласно истории диалога (если она нужна для контекста).
 Вопрос пользователя: {question}
+История диалога: {history}
 Поисковый запрос (только ключевые слова):""")
 rewrite_chain = query_rewrite_prompt | llm | StrOutputParser()
 
-# Сессия
+# Инициализация сессии
 if "messages" not in st.session_state: st.session_state.messages = []
 if "formality" not in st.session_state: st.session_state.formality = "🛡️ Строгий (только контекст)"
+if "last_document" not in st.session_state: st.session_state.last_document = None
 
 # Боковая панель
 with st.sidebar:
@@ -382,6 +547,16 @@ with st.sidebar:
     st.subheader("Поиск")
     top_k_retrieval = st.slider("Документов для поиска", 3, 10, 5, 1)
     top_k_rerank = st.slider("Документов после реранкинга", 1, 5, 2, 1)
+
+    st.subheader("Память диалога")
+    history_depth = st.slider(
+        "Глубина истории (сообщений)",
+        min_value=3,
+        max_value=15,
+        value=5,
+        step=1,
+        help="Сколько последних сообщений учитывать в контексте"
+    )
 
     # Статистика
     st.markdown("---")
@@ -411,10 +586,6 @@ with st.sidebar:
         except Exception as e:
             st.error(f"Ошибка: {e}")
 
-    if st.button("️ Очистить историю"):
-        st.session_state.messages = []
-        st.rerun()
-
 # Основной интерфейс
 st.markdown('<h1 class="main-header">🛡️ ИБ-Консультант</h1>', unsafe_allow_html=True)
 st.markdown("Интеллектуальная система анализа нормативных документов по информационной безопасности")
@@ -443,9 +614,12 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
 
     with st.chat_message("assistant"):
         try:
+            #history_text = format_history(st.session_state.messages[:-1])
+            history_text = load_history_from_logs(max_messages=history_depth)
+            last_doc = st.session_state.last_document or "Не указан"
             # 1. Обычный RAG
             with st.spinner(" Переформулирую запрос..."):
-                raw_rewritten = rewrite_chain.invoke({"question": prompt_text})
+                raw_rewritten = rewrite_chain.invoke({"question": prompt_text, "history": history_text})
                 clean_rewritten = re.sub(r'<think>.*?</think>', '', raw_rewritten, flags=re.DOTALL).strip()
                 if "Поисковый запрос:" in clean_rewritten:
                     clean_rewritten = clean_rewritten.split("Поисковый запрос:")[-1].strip()
@@ -503,19 +677,27 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                     st.write(f"⚠️ **Совпадение не найдено**")
 
             # 3. Генерация ответа
+
+
             with st.spinner("⚡ Генерация ответа..."):
                 current_temp = 0.0 if formality == "🛡️ Строгий (только контекст)" else 0.1
 
                 current_prompt = PROMPT_HARD if formality == "🛡️ Строгий (только контекст)" else PROMPT_DEFAULT
                 generation_chain = current_prompt | llm | StrOutputParser()
 
+
                 # Передаём температуру через config
-                result = generation_chain.invoke(
-                    {"context": context, "question": prompt_text},
+                result = generation_chain.invoke({
+                    "context": context,
+                    "question": prompt_text,
+                    "history": history_text,
+                    "last_document": last_doc
+                    },
                     config={"temperature": current_temp}
                 )
-                clean_result = re.sub(r'<think>.*?</think>', '', result, flags=re.DOTALL).strip()
-                clean_result = re.sub(r'\n\s*\n', '\n', clean_result).strip()
+                #clean_result = re.sub(r'<think>.*?</think>', '', result, flags=re.DOTALL).strip()
+                #clean_result = re.sub(r'\n\s*\n', '\n', clean_result).strip()
+                clean_result = clean_think_tags(result)
                 if clean_result.startswith("Ответ:"): clean_result = clean_result[len("Ответ:"):].strip()
 
             badge_class = "mode-hard" if formality == "🛡️ Строгий (только контекст)" else "mode-def"
@@ -538,6 +720,30 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                 "style": formality,
                 "agent_mode": agent_mode
             })
+
+            # Логирование
+            log_data = {
+                "user_question": prompt_text,
+                "assistant_response": clean_result,
+                "mode": formality,
+                "agent_used": agent_mode is not None,
+                "agent_document": agent_mode,
+                "sources": [s['source'] for s in sources_data],
+                "context_length_chars": len(context),
+                "history_length": len(st.session_state.messages)
+            }
+            log_interaction(log_data)
+
+            # Обновляем якорь контекста
+            if agent_mode:
+                st.session_state.last_document = agent_mode
+            elif docs:
+                # Берём самый частый источник из найденных
+                from collections import Counter
+                sources = [doc.metadata.get('source', '') for doc in docs]
+                most_common = Counter(sources).most_common(1)[0][0]
+                if most_common:
+                    st.session_state.last_document = most_common
 
         except Exception as e:
             st.error(f"❌ Ошибка: {str(e)}")
