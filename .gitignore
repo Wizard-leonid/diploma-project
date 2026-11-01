@@ -9,6 +9,7 @@ chroma_db_production/
 chroma_db_legal_advanced/
 legal_docs/
 logs/
+markdown_cache/
 
 __pycache__/
 *.py[cod]

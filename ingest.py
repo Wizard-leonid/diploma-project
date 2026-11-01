@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import anydoc
 import torch
 from pathlib import Path
@@ -12,9 +13,119 @@ import pymupdf
 import numpy as np
 import cv2
 import easyocr
+import shutil
+import hashlib
+
+db_path = Path(__file__).resolve().parent / "chroma_db_legal_advanced"
+
+if db_path.exists():
+    shutil.rmtree(db_path)
+
+print("Удаление текущей базы...")
 
 load_dotenv()
 os.environ["HF_TOKEN"] = os.getenv("HF_TOKEN", "")
+RE_APPLY_OUTDATED = False
+
+# Папка для кэша markdown
+CACHE_DIR = Path("./markdown_cache")
+CACHE_DIR.mkdir(exist_ok=True)
+
+def get_file_hash(file_path: Path) -> str:
+    """Вычисляет SHA256 хэш файла"""
+    hasher = hashlib.sha256()
+    with open(file_path, 'rb') as f:
+        # Читаем файл чанками по 64KB для больших файлов
+        while chunk := f.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+def get_cached_md(source_id: str, original_hash: str) -> str | None:
+    """
+    Возвращает кэшированный markdown, если он существует и хэш совпадает.
+    Иначе возвращает None.
+    """
+    md_cache_path = CACHE_DIR / f"{source_id}.md"
+    hash_cache_path = CACHE_DIR / f"{source_id}.hash"
+
+    if md_cache_path.exists() and hash_cache_path.exists():
+        # Проверяем хэш
+        with open(hash_cache_path, 'r', encoding='utf-8') as f:
+            cached_hash = f.read().strip()
+
+        if cached_hash == original_hash:
+            # Хэш совпадает — используем кэш
+            with open(md_cache_path, 'r', encoding='utf-8') as f:
+                return f.read()
+
+    return None
+
+def save_to_cache(source_id: str, md_text: str, original_hash: str):
+    """Сохраняет markdown и хэш в кэш"""
+    md_cache_path = CACHE_DIR / f"{source_id}.md"
+    hash_cache_path = CACHE_DIR / f"{source_id}.hash"
+
+    with open(md_cache_path, 'w', encoding='utf-8') as f:
+        f.write(md_text)
+
+    with open(hash_cache_path, 'w', encoding='utf-8') as f:
+        f.write(original_hash)
+
+def load_document_metadata():
+    """Загружает метаданные из metadata.json и outdated.json"""
+    metadata_file = Path("./docs_parser/metadata.json")
+    outdated_file = Path("./docs_parser/outdated.json")
+
+    # Загружаем основные метаданные
+    docs_metadata = {}
+    if metadata_file.exists():
+        with open(metadata_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            for doc in data.get('documents', []):
+                source_id = doc.get('source_id', '')
+                if source_id:
+                    docs_metadata[source_id] = doc
+
+    # Загружаем устаревшие документы
+    outdated_docs = {}
+    if outdated_file.exists():
+        with open(outdated_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            for doc in data.get('outdated', []):
+                source_id = doc.get('source_id', '')
+                if source_id:
+                    outdated_docs[source_id] = doc
+
+    # Повторно применяем outdated поверх metadata, если нужно
+    if RE_APPLY_OUTDATED:
+        for source_id, outdated_info in outdated_docs.items():
+            if source_id in docs_metadata:
+                docs_metadata[source_id]['is_outdated'] = True
+                docs_metadata[source_id]['status'] = 'утратил силу'
+                docs_metadata[source_id]['superseded_by'] = outdated_info.get('superseded_by')
+                docs_metadata[source_id]['outdated_reason'] = outdated_info.get('reason', '')
+                docs_metadata[source_id]['outdated_date'] = outdated_info.get('outdated_date', '')
+            else:
+                # Если документа нет в metadata, создаём минимальную запись
+                docs_metadata[source_id] = {
+                    'source_id': source_id,
+                    'is_outdated': True,
+                    'status': 'утратил силу',
+                    'superseded_by': outdated_info.get('superseded_by'),
+                    'outdated_reason': outdated_info.get('reason', ''),
+                    'outdated_date': outdated_info.get('outdated_date', '')
+                }
+
+    print(f"Загружено метаданных: {len(docs_metadata)}")
+    print(f"Устаревших документов: {len(outdated_docs)}")
+
+    return docs_metadata
+
+def get_source_id_from_filename(filename):
+    return Path(filename).stem
+
+print("Загрузка метаданных документов...")
+docs_metadata = load_document_metadata()
 
 print("Запуск гибридной индексации...")
 
@@ -76,126 +187,151 @@ def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200
     return final_chunks
 
 # Конвертация файлов через anydoc
+# Конвертация файлов через anydoc
 print("\nЭтап 1: Конвертация документов в Markdown...")
 all_md_texts = []
+cache_hits = 0
+cache_misses = 0
 
 for file_path in files:
     file_name = file_path.name
     file_ext = file_path.suffix.lower()
-    
-    # Пропускаем уже готовые текстовые форматы, обрабатываем их вручную
+    source_id = get_source_id_from_filename(file_name)
+
+    # Вычисляем хэш исходного файла
+    original_hash = get_file_hash(file_path)
+
+    # Проверяем кэш
+    cached_md = get_cached_md(source_id, original_hash)
+
+    if cached_md:
+        # Кэш найден и актуален
+        print(f"Кэш: {file_name} (используем кэшированный)")
+        all_md_texts.append((file_name, cached_md))
+        cache_hits += 1
+        continue
+
+    cache_misses += 1
+
+    # Кэш не найден — обрабатываем файл
+    # Пропускаем уже готовые текстовые форматы
     if file_ext in [".txt", ".md"]:
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 md_text = f"# {file_name}\n\n" + f.read()
             md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
             if len(md_text) > 100:
-                print(f" Прочитан текстовый файл: {file_name}")
+                print(f"Прочитан текстовый файл: {file_name}")
                 all_md_texts.append((file_name, md_text))
+                # Сохраняем в кэш
+                save_to_cache(source_id, md_text, original_hash)
         except Exception as e:
-            print(f" Ошибка чтения {file_name}: {e}")
+            print(f"Ошибка чтения {file_name}: {e}")
         continue
 
-    print(f" Конвертация: {file_name} ...", end=" ")
-    
+    print(f"Конвертация: {file_name} ...", end=" ")
+
     try:
         # Основная попытка конвертации
         md_text = anydoc.to_markdown(str(file_path))
-        
         md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
         if len(md_text) > 100:
-            print(" Успешно")
+            print("Успешно")
             all_md_texts.append((file_name, md_text))
+            # Сохраняем в кэш
+            save_to_cache(source_id, md_text, original_hash)
         else:
-            print(" Пустой или слишком короткий результат")
-
+            print("️ Пустой или слишком короткий результат")
     except anydoc.NeedsOcrError:
         print(f"\n   Обнаружены сканы. Запускаю EasyOCR...", end=" ")
         try:
             doc = pymupdf.open(str(file_path))
             full_text = []
-
             for page_num in range(len(doc)):
                 page = doc[page_num]
-                # Рендерим страницу в изображение (масштаб 2x для качества)
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
-
                 img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-
-                # EasyOCR требует 3 канала (RGB). Конвертируем, если их 4 (RGBA) или 1 (Grayscale)
                 if pix.n == 4:
                     img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
                 elif pix.n == 1:
                     img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
-
-                # Распознаем текст
                 result = ocr_reader.readtext(img)
-
                 if result:
-                    # Собираем только распознанный текст
                     page_text = " ".join([res[1] for res in result])
                     full_text.append(f"--- Страница {page_num + 1} ---\n{page_text}")
-
             doc.close()
             md_text = "\n\n".join(full_text)
             md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
-
             if len(md_text) > 100:
-                print(" Успешно (EasyOCR)")
+                print("Успешно (EasyOCR)")
                 all_md_texts.append((file_name, md_text))
+                # Сохраняем в кэш
+                save_to_cache(source_id, md_text, original_hash)
             else:
-                print(" Пустой результат")
-
+                print("️ Пустой результат")
         except Exception as local_ocr_err:
-            print(f" Ошибка OCR: {local_ocr_err}")
-
+            print(f"Ошибка OCR: {local_ocr_err}")
     except anydoc.MalformedError as e:
         if "wrong magic number" in str(e) or "OLE2" in str(e):
-            print("\n    Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
+            print("\n    🔄 Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
             try:
                 from bs4 import BeautifulSoup
                 with open(file_path, "r", encoding="utf-8") as f:
                     html_content = f.read()
-                
-                # Очищаем HTML от тегов, оставляя только текст с переносами строк
                 soup = BeautifulSoup(html_content, "html.parser")
-                
-                # Извлекаем текст, добавляя заголовок с именем файла для контекста
                 md_text = f"# {file_name}\n\n" + soup.get_text(separator="\n", strip=True)
                 md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
-                
                 if len(md_text) > 100:
-                    print(" Успешно (через BeautifulSoup)")
+                    print("Успешно (через BeautifulSoup)")
                     all_md_texts.append((file_name, md_text))
+                    save_to_cache(source_id, md_text, original_hash)
                 else:
-                    print(" Извлечён пустой текст")
+                    print("Извлечён пустой текст")
             except Exception as html_err:
-                print(f" Ошибка парсинга HTML: {html_err}")
+                print(f"❌ Ошибка парсинга HTML: {html_err}")
         else:
-            print(f" Пропущено (Malformed): {e}")
-            
+            print(f"Пропущено (Malformed): {e}")
     except anydoc.ConvertError as e:
-        print(f" Пропущено ({type(e).__name__}): {e}")
+        print(f"Пропущено ({type(e).__name__}): {e}")
     except Exception as e:
-        print(f" Критическая ошибка: {e}")
+        print(f"Критическая ошибка: {e}")
 
-if not all_md_texts:
-    print("\n Не удалось сконвертировать ни одного файла. Завершение.")
-    exit(1)
+print(f"\n Статистика кэша: {cache_hits} из кэша, {cache_misses} обработано заново")
 
 # 3 Чанкинг подготовленных markdown
 print("\nЭтап 2: Гибридный чанкинг...")
 all_documents = []
 
 for file_name, md_text in all_md_texts:
+    # Определяем source_id
+    source_id = get_source_id_from_filename(file_name)
+
+    # Получаем метаданные для этого файла
+    doc_meta = docs_metadata.get(source_id, {})
+
+    # Разбиваем на чанки
     chunks = legal_recursive_chunker(md_text, max_chars=4000, overlap=200)
-    
+
+    # Добавляем чанки в базу вместе с метаданными
     for i, chunk in enumerate(chunks):
         all_documents.append(Document(
             page_content=chunk,
             metadata={
-                "source": file_name,
-                "chunk_id": i
+                'source_id': source_id,
+                'source_name': doc_meta.get('source_name', file_name),
+                'short_name': doc_meta.get('short_name', source_id),
+                'issuer': doc_meta.get('issuer', 'Неизвестно'),
+                'issuer_code': doc_meta.get('issuer_code', 'unknown'),
+                'doc_type': doc_meta.get('doc_type', 'Неизвестно'),
+                'doc_number': doc_meta.get('doc_number', ''),
+                'doc_date': doc_meta.get('doc_date', ''),
+                'is_outdated': doc_meta.get('is_outdated', False),
+                'superseded_by': doc_meta.get('superseded_by', ''),
+                'status': doc_meta.get('status', 'неизвестно'),
+                'outdated_reason': doc_meta.get('outdated_reason', ''),
+                'outdated_date': doc_meta.get('outdated_date', ''),
+                'categories': doc_meta.get('categories', []),
+                'url': doc_meta.get('url', '')
             }
         ))
 
