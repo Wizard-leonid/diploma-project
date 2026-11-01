@@ -58,9 +58,10 @@ st.markdown("""
 # Цветовая кодировка по издателям
 ISSUER_COLORS = {
     'fstek': {'bg': '#3b82f6', 'text': 'white', 'icon': '🛡️', 'name': 'ФСТЭК России'},
-    'government': {'bg': '#ef4444', 'text': 'white', 'icon': '️', 'name': 'Правительство РФ'},
+    'government': {'bg': '#ef4444', 'text': 'white', 'icon': '🏛️', 'name': 'Правительство РФ'},
     'rf': {'bg': '#10b981', 'text': 'white', 'icon': '⚖️', 'name': 'Российская Федерация'},
-    'president': {'bg': '#f59e0b', 'text': 'white', 'icon': '', 'name': 'Президент РФ'},
+    'president': {'bg': '#f59e0b', 'text': 'white', 'icon': '👑', 'name': 'Президент РФ'},
+    'rosstandart': {'bg': '#8b5cf6', 'text': 'white', 'icon': '📏', 'name': 'Росстандарт'},
     'unknown': {'bg': '#6b7280', 'text': 'white', 'icon': '📄', 'name': 'Неизвестно'}
 }
 

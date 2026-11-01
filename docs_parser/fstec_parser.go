@@ -67,6 +67,56 @@ type Parser struct {
 	usedSourceIDs map[string]int
 }
 
+type docTypeRule struct {
+	keywords []string
+	code     string
+	human    string
+}
+
+// Правила определения типа документа
+// Поддерживаются падежи, чтобы надежно находить слово в любом месте предложения
+var docTypeRules = []docTypeRule{
+	{[]string{"федеральный закон"}, "fz", "ФЗ"},
+	{[]string{"закон российской федерации", "закон рф", "кодекс российской федерации"}, "law", "Закон РФ"},
+	{[]string{"указ президента"}, "ukaz", "Указ"},
+	{[]string{"постановление правительства"}, "decree", "Постановление"},
+	{[]string{"правила", "правил", "правилами"}, "rules", "Правила"},
+	{[]string{"порядок", "порядка", "порядке", "порядку"}, "procedure", "Порядок"},
+	{[]string{"методическ", "методика", "методики", "методике", "методику"}, "method", "Методический документ"},
+	{[]string{"перечень", "перечня", "перечне", "перечню"}, "list", "Перечень"},
+	{[]string{"требования", "требований", "требование", "требованиям", "требованиями"}, "requirements", "Требования"},
+	{[]string{"рекомендации", "рекомендаций", "рекомендациям", "рекомендациями"}, "recommend", "Рекомендации"},
+	{[]string{"базовая модель", "базовой модели", "базовую модель", "базовою моделью"}, "model", "Базовая модель"},
+	{[]string{"приказ", "приказа", "приказом", "приказу", "приказы"}, "order", "Приказ"},
+	{[]string{"информационное сообщение", "информационного сообщения", "информационному сообщению"}, "info", "Информационное сообщение"},
+	{[]string{"информационное письмо", "информационного письма", "информационному письму"}, "letter", "Информационное письмо"},
+	{[]string{"руководящий документ", "руководящего документа", "рд "}, "rd", "РД"},
+}
+
+// DetermineDocType находит тип документа по позиции ключевого слова
+// Побеждает то слово, которое встречается в строке раньше остальных (имеет наименьший индекс)
+func DetermineDocType(title string) (string, string) {
+	s := strings.ToLower(title)
+
+	bestIndex := len(s) + 1
+	bestCode := "doc"
+	bestHuman := "Документ"
+
+	for _, rule := range docTypeRules {
+		for _, kw := range rule.keywords {
+			idx := strings.Index(s, kw)
+			// Если слово найдено и его позиция меньше (ближе к началу), чем у текущего лидера
+			if idx != -1 && idx < bestIndex {
+				bestIndex = idx
+				bestCode = rule.code
+				bestHuman = rule.human
+			}
+		}
+	}
+
+	return bestCode, bestHuman
+}
+
 func NewParser(docsDir, metadataFile string) *Parser {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
@@ -150,7 +200,6 @@ func cleanText(s string) string {
 }
 
 // isInfoOrLetterType определяет, является ли тип документа информационным сообщением/письмом
-// Для таких документов "номер" — это служебный код подразделения (240/XX/YYYY), а не номер документа
 func isInfoOrLetterType(docType string) bool {
 	return docType == "info" || docType == "letter"
 }
@@ -160,6 +209,8 @@ func isInfoOrLetterType(docType string) bool {
 func GenerateSourceID(title string, docDate string) string {
 	s := cleanText(title)
 	s = strings.ToLower(s)
+
+	docTypeCode, _ := DetermineDocType(s)
 
 	issuer := "fstek"
 	if strings.Contains(s, "закон российской федерации") || strings.Contains(s, "закон рф") || strings.Contains(s, "кодекс российской федерации") {
@@ -172,43 +223,12 @@ func GenerateSourceID(title string, docDate string) string {
 		issuer = "government"
 	}
 
-	docType := "doc"
-	if strings.Contains(s, "федеральный закон") {
-		docType = "fz"
-	} else if strings.Contains(s, "закон российской федерации") || strings.Contains(s, "закон рф") {
-		docType = "law"
-	} else if strings.Contains(s, "указ президента") {
-		docType = "ukaz"
-	} else if strings.Contains(s, "постановление правительства") {
-		docType = "decree"
-	} else if strings.Contains(s, "приказ") {
-		docType = "order"
-	} else if strings.Contains(s, "информационное сообщение") {
-		docType = "info"
-	} else if strings.Contains(s, "информационное письмо") {
-		docType = "letter"
-	} else if strings.Contains(s, "методический документ") || strings.Contains(s, "методика") {
-		docType = "method"
-	} else if strings.Contains(s, "рекомендации") {
-		docType = "recommend"
-	} else if strings.Contains(s, "базовая модель") {
-		docType = "model"
-	} else if strings.Contains(s, "требования") {
-		docType = "requirements"
-	} else if strings.Contains(s, "порядок") {
-		docType = "procedure"
-	} else if strings.Contains(s, "перечень") {
-		docType = "list"
-	} else if strings.Contains(s, "руководящий документ") {
-		docType = "rd"
-	}
-
 	docNumber := ""
 	// Для информационных сообщений и писем используем дату
-	if !isInfoOrLetterType(docType) {
+	if !isInfoOrLetterType(docTypeCode) {
 		patterns := []string{
-			`n\s+([\d\-a-z/]+)`,
-			`№\s*([\d\-a-z/]+)`,
+			`n\s+([\d\-a-zа-яё/]+)`,
+			`№\s*([\d\-a-zа-яё/]+)`,
 			`(\d+-фз)`,
 		}
 		for _, pattern := range patterns {
@@ -222,23 +242,55 @@ func GenerateSourceID(title string, docDate string) string {
 	}
 
 	if docNumber != "" {
-		return fmt.Sprintf("%s-%s-%s", issuer, docType, docNumber)
+		// Если тип документа уже указывает на закон, убираем суффикс "фз" из номера
+		if docTypeCode == "fz" || docTypeCode == "law" {
+			lowerNum := strings.ToLower(docNumber)
+			lowerNum = strings.TrimSuffix(lowerNum, "-фз")
+			lowerNum = strings.TrimSuffix(lowerNum, "фз")
+			docNumber = lowerNum
+		}
+		return fmt.Sprintf("%s-%s-%s", issuer, docTypeCode, docNumber)
 	} else if docDate != "" {
 		dateClean := strings.ReplaceAll(docDate, "-", "_")
-		return fmt.Sprintf("%s-%s-%s", issuer, docType, dateClean)
+		return fmt.Sprintf("%s-%s-%s", issuer, docTypeCode, dateClean)
 	}
 
 	h := sha256.Sum256([]byte(title))
-	return fmt.Sprintf("%s-%s-%s", issuer, docType, hex.EncodeToString(h[:])[:8])
+	return fmt.Sprintf("%s-%s-%s", issuer, docTypeCode, hex.EncodeToString(h[:])[:8])
 }
 
-// ResolveSourceID добавляет короткий хеш URL к source_id, если он уже используется
-func (p *Parser) ResolveSourceID(baseID string, url string) string {
+// ResolveSourceID разрешает коллизии source_id с учётом даты документа
+// Приоритет:
+// 1. Если baseID свободен — используем его
+// 2. Если занят документом с другой датой - добавляем дату
+// 3. Если занят документом с такой же датой - добавляем короткий хеш URL
+func (p *Parser) ResolveSourceID(baseID string, docDate string, url string) string {
 	if p.usedSourceIDs[baseID] == 0 {
 		p.usedSourceIDs[baseID] = 1
 		return baseID
 	}
-	// Коллизия — добавляем хеш URL
+
+	// Ищем существующий документ с таким baseID
+	for _, existing := range p.Metadata.Documents {
+		if existing.SourceID == baseID {
+			// Нашли - сравниваем даты
+			if docDate != "" && existing.DocDate != docDate {
+				// Даты разные - добавляем дату как суффикс (читабельнее, чем хеш)
+				dateSuffix := strings.ReplaceAll(docDate, "-", "_")
+				resolved := fmt.Sprintf("%s_%s", baseID, dateSuffix)
+				// На всякий случай проверяем, что новый ID тоже свободен
+				for p.usedSourceIDs[resolved] > 0 {
+					resolved = resolved + "_2"
+				}
+				p.usedSourceIDs[resolved] = 1
+				return resolved
+			}
+			// Даты совпадают (или пустые) - переходим к хешу URL
+			break
+		}
+	}
+
+	// Даты совпадают - добавляем короткий хеш URL
 	h := sha256.Sum256([]byte(url))
 	suffix := hex.EncodeToString(h[:])[:6]
 	resolved := fmt.Sprintf("%s-%s", baseID, suffix)
@@ -267,50 +319,8 @@ func ExtractIssuer(title string) (string, string) {
 }
 
 func ExtractDocType(title string) string {
-	s := strings.ToLower(title)
-	if strings.Contains(s, "федеральный закон") {
-		return "ФЗ"
-	}
-	if strings.Contains(s, "закон российской федерации") || strings.Contains(s, "закон рф") {
-		return "Закон РФ"
-	}
-	if strings.Contains(s, "указ президента") {
-		return "Указ"
-	}
-	if strings.Contains(s, "постановление правительства") {
-		return "Постановление"
-	}
-	if strings.Contains(s, "приказ") {
-		return "Приказ"
-	}
-	if strings.Contains(s, "информационное сообщение") {
-		return "Информационное сообщение"
-	}
-	if strings.Contains(s, "информационное письмо") {
-		return "Информационное письмо"
-	}
-	if strings.Contains(s, "методический документ") || strings.Contains(s, "методика") {
-		return "Методический документ"
-	}
-	if strings.Contains(s, "рекомендации") {
-		return "Рекомендации"
-	}
-	if strings.Contains(s, "базовая модель") {
-		return "Базовая модель"
-	}
-	if strings.Contains(s, "требования") {
-		return "Требования"
-	}
-	if strings.Contains(s, "порядок") {
-		return "Порядок"
-	}
-	if strings.Contains(s, "перечень") {
-		return "Перечень"
-	}
-	if strings.Contains(s, "руководящий документ") {
-		return "РД"
-	}
-	return "Документ"
+	_, docTypeHuman := DetermineDocType(title)
+	return docTypeHuman
 }
 
 func ExtractDocNumber(title string) string {
@@ -320,8 +330,8 @@ func ExtractDocNumber(title string) string {
 		return ""
 	}
 	patterns := []string{
-		`(?i)N\s+([\d\-A-Za-z/]+)`,
-		`(?i)№\s*([\d\-A-Za-z/]+)`,
+		`(?i)N\s+([\d\-A-Za-zА-ЯЁ/]+)`,
+		`(?i)№\s*([\d\-A-Za-zА-ЯЁ/]+)`,
 		`(?i)(\d+-фз)`,
 	}
 	for _, pattern := range patterns {
@@ -565,41 +575,120 @@ func (p *Parser) ProcessAllDocuments() error {
 			docDateStr = htmlDate.Format("2006-01-02")
 		}
 
-		// Генерируем базовый source_id (без учёта коллизий)
+		// Генерируем базовый source_id
 		baseID := GenerateSourceID(shortTitle, docDateStr)
-		// Разрешаем коллизии через хеш URL
-		sourceID := p.ResolveSourceID(baseID, fullURL)
 
-		// Проверяем, есть ли уже в метаданных
-		for _, existing := range p.Metadata.Documents {
-			if existing.SourceID == sourceID {
-				log.Printf("○ Уже в метаданных: %s", sourceID)
-				skippedCount++
-				return
-			}
-		}
-
-		log.Printf("→ Обработка: %s (id: %s)", shortTitle, sourceID)
+		sourceID := p.ResolveSourceID(baseID, docDateStr, fullURL)
 
 		if pdfURL == "" {
 			log.Printf("  ⊘ PDF не найден на странице")
 			return
 		}
 
-		filename := sourceID + ".pdf"
-		localPath := filepath.Join(p.DocsDir, filename)
-
-		if _, err := os.Stat(localPath); err != nil {
-			log.Printf("  ↓ Скачивание: %s", filename)
-			if err := p.downloadFileWithRetry(pdfURL, localPath); err != nil {
-				log.Printf("  ✗ Ошибка скачивания: %v", err)
-				return
+		// Проверяем, есть ли уже в метаданных документ с таким baseID
+		var existingDoc *Document
+		for i := range p.Metadata.Documents {
+			if p.Metadata.Documents[i].SourceID == baseID {
+				existingDoc = &p.Metadata.Documents[i]
+				break
 			}
-		} else {
-			log.Printf("  ○ Файл уже существует")
 		}
 
-		hash, _ := hashFile(localPath)
+		var localPath string
+		var hash string
+
+		if existingDoc != nil {
+			// Документ с таким baseID уже есть в метаданных
+			if existingDoc.URL == fullURL {
+				log.Printf("○ Уже в метаданных (полное совпадение URL): %s", baseID)
+				skippedCount++
+				return
+			}
+
+			log.Printf("→ Обработка: %s (id: %s) - проверка на дубликат по хешу", shortTitle, baseID)
+
+			if pdfURL == "" {
+				log.Printf("  ⊘ PDF не найден на странице")
+				return
+			}
+
+			// Скачиваем во временный файл для проверки хеша
+			tempPath := filepath.Join(p.DocsDir, "temp_check_"+baseID+".pdf")
+			err := p.downloadFileWithRetry(pdfURL, tempPath)
+			if err != nil {
+				log.Printf("  ⚠ Ошибка скачивания для проверки хеша: %v. Пропускаем.", err)
+				os.Remove(tempPath)
+				skippedCount++
+				return
+			}
+
+			newHash, err := hashFile(tempPath)
+			if err != nil {
+				log.Printf("  ⚠ Ошибка вычисления хеша: %v. Пропускаем.", err)
+				os.Remove(tempPath)
+				skippedCount++
+				return
+			}
+
+			// Получаем хеш существующего документа
+			existingHash := existingDoc.Hash
+			if existingHash == "" && existingDoc.LocalPath != "" {
+				if computedHash, err := hashFile(existingDoc.LocalPath); err == nil {
+					existingHash = computedHash
+				}
+			}
+
+			if existingHash != "" && newHash == existingHash {
+				log.Printf("  ○ Хеш совпадает с существующим документом. Пропускаем дубликат: %s", baseID)
+				os.Remove(tempPath)
+				skippedCount++
+				return
+			}
+
+			log.Printf("  ! Хеш отличается — это другой документ. Используем id: %s", sourceID)
+			localPath = filepath.Join(p.DocsDir, sourceID+".pdf")
+
+			// Перемещаем временный файл в итоговый
+			if err := os.Rename(tempPath, localPath); err != nil {
+				log.Printf("  ✗ Ошибка перемещения файла: %v", err)
+				os.Remove(tempPath)
+				return
+			}
+			hash = newHash
+		} else {
+			// Документа с таким baseID ещё нет - используем baseID как sourceID
+			sourceID = baseID
+			// Регистрируем ID в usedSourceIDs
+			p.usedSourceIDs[sourceID] = 1
+
+			if pdfURL == "" {
+				log.Printf("  ⊘ PDF не найден на странице")
+				return
+			}
+
+			filename := sourceID + ".pdf"
+			localPath = filepath.Join(p.DocsDir, filename)
+
+			log.Printf("→ Обработка: %s (id: %s)", shortTitle, sourceID)
+
+			if _, err := os.Stat(localPath); err != nil {
+				log.Printf("  ↓ Скачивание: %s", filename)
+				if err := p.downloadFileWithRetry(pdfURL, localPath); err != nil {
+					log.Printf("  ✗ Ошибка скачивания: %v", err)
+					return
+				}
+			} else {
+				log.Printf("  ○ Файл уже существует локально")
+			}
+
+			var err error
+			hash, err = hashFile(localPath)
+			if err != nil {
+				log.Printf("  ⚠ Ошибка вычисления хеша: %v", err)
+				hash = ""
+			}
+		}
+
 		issuer, issuerCode := ExtractIssuer(fullName)
 		supersededBy := p.checkSuperseded(sourceID)
 		status := "действующий"
@@ -675,9 +764,9 @@ func main() {
 		log.Fatalf("Ошибка обработки: %v", err)
 	}
 
-	if err := parser.RunPythonScript("ingest.py"); err != nil {
-		log.Printf("Предупреждение: %v", err)
-	}
+	//if err := parser.RunPythonScript("ingest.py"); err != nil {
+	//	log.Printf("Предупреждение: %v", err)
+	//}
 
 	log.Println("=== Готово! ===")
 }

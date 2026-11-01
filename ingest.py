@@ -186,11 +186,44 @@ def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200
             
     return final_chunks
 
-# Конвертация файлов через anydoc
-print("\nЭтап 1: Конвертация документов в Markdown...")
-all_md_texts = []
-cache_hits = 0
-cache_misses = 0
+def is_text_valid(text: str, min_length: int = 200) -> bool:
+    """
+    Проверяет, является ли извлечённый текст адекватным.
+    Возвращает True если текст валидный, False если похоже на мусор.
+    """
+    if len(text) < min_length:
+        return False
+
+    # Распространённые русские слова, которые должны быть в юридическом документе
+    common_words = [
+        'приказ', 'требования', 'информации', 'защиты', 'документ',
+        'утвержден', 'федеральный', 'закон', 'постановление', 'россии',
+        'обеспечения', 'безопасности', 'объектов', 'систем', 'данных',
+        'настоящий', 'настоящие', 'положения', 'меры', 'средства',
+        'организации', 'оператор', 'пользователь', 'доступ', 'обработки',
+        'хранения', 'передачи', 'контроль', 'надзор', 'ответственность',
+        'лицензирование', 'сертификация', 'аттестация', 'категории'
+    ]
+
+    text_lower = text.lower()
+
+    # Считаем, сколько распространённых слов найдено
+    found_words = sum(1 for word in common_words if word in text_lower)
+
+    # Если нашли хотя бы 3 распространённых слова - текст валидный
+    if found_words >= 3:
+        return True
+
+    # Дополнительная проверка: доля русских букв
+    russian_chars = sum(1 for c in text if 'а' <= c.lower() <= 'я' or c == 'ё')
+    total_chars = len(text.replace(' ', '').replace('\n', '').replace('\t', ''))
+
+    if total_chars > 0:
+        russian_ratio = russian_chars / total_chars
+        if russian_ratio > 0.3:  # Хотя бы 30% русских букв
+            return True
+
+    return False
 
 def extract_text_from_pdf(file_path):
     """Пытается извлечь текст напрямую из PDF без OCR"""
@@ -217,6 +250,12 @@ def extract_text_from_pdf(file_path):
     except Exception as e:
         print(f"Ошибка извлечения текста: {e}")
         return None
+
+# Конвертация файлов через anydoc
+print("\nЭтап 1: Конвертация документов в Markdown...")
+all_md_texts = []
+cache_hits = 0
+cache_misses = 0
 
 for file_path in files:
     file_name = file_path.name
@@ -257,14 +296,20 @@ for file_path in files:
 
     if file_ext == ".pdf":
         # Попытка прямого считывание текстового слоя pdf
-        md_text = extract_text_from_pdf(file_path)
-        if md_text:
-            # Текст извлечен успешно
-            md_text = f"# {file_name}\n\n" + md_text
-            md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
-            all_md_texts.append((file_name, md_text))
-            save_to_cache(source_id, md_text, original_hash)
-            continue
+        raw_text = extract_text_from_pdf(file_path)
+        if raw_text:
+            if len(raw_text) > 100 and is_text_valid(raw_text):
+                # Текст извлечен успешно
+                md_text = raw_text
+                md_text = f"# {file_name}\n\n" + md_text
+                md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+                all_md_texts.append((file_name, md_text))
+                save_to_cache(source_id, md_text, original_hash)
+                continue
+            elif len(raw_text) > 100:
+                print(" Текст извлечен, но похоже он битый, пробуем другие методы...", end=" ")
+            else:
+                print(" Пустой результат, пробуем другие методы...", end=" ")
 
     try:
         # Попытка конвертации через anydoc
@@ -308,7 +353,7 @@ for file_path in files:
             print(f"Ошибка OCR: {local_ocr_err}")
     except anydoc.MalformedError as e:
         if "wrong magic number" in str(e) or "OLE2" in str(e):
-            print("\n    🔄 Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
+            print("\n    Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
             try:
                 from bs4 import BeautifulSoup
                 with open(file_path, "r", encoding="utf-8") as f:
@@ -323,7 +368,7 @@ for file_path in files:
                 else:
                     print("Извлечён пустой текст")
             except Exception as html_err:
-                print(f"❌ Ошибка парсинга HTML: {html_err}")
+                print(f"Ошибка парсинга HTML: {html_err}")
         else:
             print(f"Пропущено (Malformed): {e}")
     except anydoc.ConvertError as e:
@@ -374,27 +419,56 @@ print(f" Всего создано {len(all_documents)} безопасных ч�
 
 # 4 Векторизация и сохранение в БД
 print("\nЭтап 3: Векторизация (BGE-M3)...")
+
+# Очищаем кэш GPU перед началом
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
     print("    Кэш видеопамяти очищен.")
 
+# Инициализируем эмбеддинги
 embeddings = HuggingFaceEmbeddings(
     model_name="BAAI/bge-m3",
-    model_kwargs={'device': 'cuda'}, # Используем GPU для скорости
+    model_kwargs={'device': 'cuda'},
     encode_kwargs={
         'normalize_embeddings': True,
-        'batch_size': 8 # Безопасный размер батча против OOM
+        'batch_size': 16  # Можно уменьшать для экономии VRAM
     }
 )
 
-print(" Сохранение в ChromaDB...")
+# Обрабатываем батчи партиями, если это необходимо
+BATCH_SIZE = 1000000 # можно уменьшить размер партии, так уменьшится количество необходимой vram, но не сильно
+total_docs = len(all_documents)
+print(f"    Всего батчей: {total_docs}")
+print(f"    Размер партии: {BATCH_SIZE}")
+
+# Создаём базу с первой партией
+first_batch = all_documents[:BATCH_SIZE]
+print(f"    Обработка партии 1/{(total_docs + BATCH_SIZE - 1) // BATCH_SIZE}...")
+
 db = Chroma.from_documents(
-    documents=all_documents,
+    documents=first_batch,
     embedding=embeddings,
     persist_directory="./chroma_db_legal_advanced"
 )
 
-print(f"\n ИНДЕКСАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
+# Обрабатываем остальные партии
+for i in range(BATCH_SIZE, total_docs, BATCH_SIZE):
+    batch = all_documents[i:i + BATCH_SIZE]
+    batch_num = (i // BATCH_SIZE) + 1
+    total_batches = (total_docs + BATCH_SIZE - 1) // BATCH_SIZE
+
+    print(f"    Обработка партии {batch_num}/{total_batches} ({len(batch)} батчей)...")
+
+    # Очищаем кэш GPU между партиями
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # Добавляем документы в существующую базу
+    db.add_documents(batch)
+
+    print(f"    Партия {batch_num} завершена")
+
+print(f"\nИНДЕКСАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
 print(f"   Обработано файлов: {len(all_md_texts)}")
 print(f"   Создано чанков: {len(all_documents)}")
 print(f"   База сохранена в: ./chroma_db_legal_advanced")

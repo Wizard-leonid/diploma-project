@@ -19,7 +19,6 @@ import (
 	"github.com/PuerkitoBio/goquery"
 )
 
-// Используем те же структуры, что и в парсере фстэка
 type Document struct {
 	SourceID     string    `json:"source_id"`
 	SourceName   string    `json:"source_name"`
@@ -64,7 +63,7 @@ func NewGostParser(docsDir, metadataFile string) *GostParser {
 	}
 
 	return &GostParser{
-		TargetURL:    "https://www.gost.ru/portal/gost/home/standarts/InformationSecurity",
+		TargetURL:    "https://rst.gov.ru/portal/gost/home/standarts/InformationSecurity",
 		DocsDir:      docsDir,
 		MetadataFile: metadataFile,
 		Metadata:     &Metadata{Documents: []Document{}},
@@ -84,7 +83,6 @@ func (p *GostParser) LoadMetadata() error {
 	if err := json.Unmarshal(data, p.Metadata); err != nil {
 		return err
 	}
-	// Восстанавливаем UsedIDs из существующих документов
 	for _, doc := range p.Metadata.Documents {
 		p.UsedIDs[doc.SourceID] = true
 	}
@@ -106,15 +104,11 @@ func (p *GostParser) doGet(url string) (*http.Response, error) {
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9")
-	req.Header.Set("Referer", "https://www.gost.ru/")
 	return p.Client.Do(req)
 }
 
-// cleanText очищает текст от лишних пробелов и символов
 func cleanText(s string) string {
-	s = strings.ReplaceAll(s, "", "")
-	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, "\u00A0", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\t", " ")
@@ -122,80 +116,90 @@ func cleanText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// NormalizeGostNumber нормализует номер ГОСТа для использования в source_id
-func NormalizeGostNumber(num string) string {
-	num = strings.TrimSpace(num)
-	// Заменяем точки на дефисы
-	num = strings.ReplaceAll(num, ".", "-")
-	// Убираем лишние пробелы
-	num = strings.Join(strings.Fields(num), " ")
-	return num
+func GenerateGostSourceID(form, number string) string {
+	form = strings.ToLower(strings.TrimSpace(form))
+	number = strings.TrimSpace(number)
+	number = strings.ReplaceAll(number, ".", "-")
+	number = strings.Join(strings.Fields(number), " ")
+
+	sanitize := func(s string) string {
+		s = strings.ReplaceAll(s, "/", "-")
+		s = strings.ReplaceAll(s, "\\", "-")
+		s = strings.ReplaceAll(s, ":", "-")
+		s = strings.ReplaceAll(s, "*", "-")
+		s = strings.ReplaceAll(s, "?", "-")
+		s = strings.ReplaceAll(s, "\"", "-")
+		s = strings.ReplaceAll(s, "<", "-")
+		s = strings.ReplaceAll(s, ">", "-")
+		s = strings.ReplaceAll(s, "|", "-")
+		return s
+	}
+
+	form = sanitize(form)
+
+	parts := []string{}
+	if form != "" {
+		switch form {
+			case "гост р исо/мэк", "гост р исо-мэк", "гост р исо мэк", "гост-р-исо-мэк":
+				form = "gost-r-iso-iec"
+			case "гост исо/мэк", "гост исо-мэк", "гост исо мэк", "гост-исо-мэк":
+				form = "gost-iso-iec"
+			case "гост р исо", "гост р-исо", "гост-р-исо":
+				form = "gost-r-iso"
+			case "гост исо", "гост-исо":
+				form = "gost-iso-iec"
+			case "гост р":
+				form = "gost-r"
+			case "гост":
+				form = "gost"
+			case "р":
+				form = "r"
+			default:
+				form = strings.ReplaceAll(form, " ", "-")
+		}
+		parts = append(parts, form)
+	}
+	if number != "" {
+		parts = append(parts, number)
+	}
+
+	id := strings.Join(parts, "-")
+	re := regexp.MustCompile(`-+`)
+	id = re.ReplaceAllString(id, "-")
+	id = strings.Trim(id, "-")
+
+	if id == "" {
+		h := sha256.Sum256([]byte(form + number))
+		return "gost-unknown-" + hex.EncodeToString(h[:])[:8]
+	}
+	return id
 }
 
-// ExtractYear извлекает год из номера ГОСТа (последние 4 цифры)
-func ExtractYear(num string) string {
+func ExtractYear(number string) string {
 	re := regexp.MustCompile(`(\d{4})\s*$`)
-	matches := re.FindStringSubmatch(num)
+	matches := re.FindStringSubmatch(number)
 	if len(matches) > 1 {
 		return matches[1]
 	}
 	return ""
 }
 
-// GenerateGostSourceID создаёт source_id для ГОСТа
-func GenerateGostSourceID(form, number string) string {
-	form = strings.ToLower(strings.TrimSpace(form))
-		number = NormalizeGostNumber(number)
-
-		// Убираем пробелы и заменяем на дефисы
-		number = strings.ReplaceAll(number, " ", "-")
-
-		// Формируем ID
-		parts := []string{}
-		if form != "" {
-			// Заменяем "гост р" на "gost-r", "гост" на "gost", "р" на "r"
-			form = strings.ReplaceAll(form, " ", "-")
-				parts = append(parts, form)
-		}
-		if number != "" {
-			parts = append(parts, number)
-		}
-
-		id := strings.Join(parts, "-")
-		// Убираем повторяющиеся дефисы
-		re := regexp.MustCompile(`-+`)
-		id = re.ReplaceAllString(id, "-")
-		id = strings.Trim(id, "-")
-
-		return id
-}
-
-// ExtractCategories извлекает категории из названия ГОСТа
 func ExtractCategories(title string) []string {
 	s := strings.ToLower(title)
 	categories := []string{}
 
 	categoryMap := []struct{ keywords []string; category string }{
-		{[]string{"криптографическая защита", "криптографических алгоритмов", "криптографические алгоритмы"}, "криптография"},
-		{[]string{"электронной цифровой подписи", "электронная цифровая подпись", "электронной подписи"}, "ЭЦП"},
-		{[]string{"хэширование", "функция хэширования"}, "хэширование"},
-		{[]string{"блочные шифры", "блочного шифра", "блочного шифрования"}, "шифрование"},
-		{[]string{"биометрическая", "биометрических"}, "биометрия"},
-		{[]string{"виртуализация", "виртуализации"}, "виртуализация"},
-		{[]string{"компьютерными инцидентами", "компьютерные инциденты", "компьютерных инцидентов"}, "инциденты"},
-		{[]string{"идентификация и аутентификация", "идентификации и аутентификации"}, "аутентификация"},
-		{[]string{"беспроводных", "wireless"}, "беспроводные сети"},
-		{[]string{"tls"}, "TLS"},
-		{[]string{"ipsec", "протокол безопасности сетевого уровня"}, "IPsec"},
-		{[]string{"платежных", "платежной карты", "pin"}, "платежные системы"},
-		{[]string{"ключей", "ключевой", "контейнер хранения ключей"}, "управление ключами"},
-		{[]string{"несанкционированного доступа", "защита от несанкционированного"}, "НСД"},
-		{[]string{"электромагнитных", "побочных электромагнитных"}, "ПЭМИН"},
-		{[]string{"уязвимост", "уязвимости"}, "уязвимости"},
-		{[]string{"безопасного программного обеспечения", "безопасной разработки"}, "безопасная разработка"},
+		{[]string{"криптографическая защита", "криптографических алгоритмов", "криптографические алгоритмы", "шифрование", "электронной цифровой подписи", "хэширования", "блочных шифров"}, "криптография"},
+		{[]string{"беспроводных", "wireless", "ip-сетей", "ip сетей"}, "беспроводные сети"},
+		{[]string{"tls", "транспортного уровня"}, "TLS"},
+		{[]string{"ipsec", "сетевого уровня"}, "IPsec"},
+		{[]string{"платежной карты", "pin", "эмиссии платежных карт"}, "платежные системы"},
+		{[]string{"ключей", "ключевой информации", "контейнер хранения ключей"}, "управление ключами"},
+		{[]string{"идентификация и аутентификация", "аутентификации"}, "аутентификация"},
+		{[]string{"уязвимост", "анализ уязвимостей"}, "уязвимости"},
+		{[]string{"безопасного программного обеспечения", "разработки программного"}, "безопасная разработка"},
 		{[]string{"сети связи", "электросвязи"}, "сети связи"},
-		{[]string{"автоматизированных систем", "автоматизированные системы"}, "АС"},
-		{[]string{"информационных систем", "информационная система"}, "ИС"},
+		{[]string{"виртуализации"}, "виртуализация"},
 	}
 
 	for _, item := range categoryMap {
@@ -217,115 +221,153 @@ func ExtractCategories(title string) []string {
 	}
 
 	if len(categories) == 0 {
-		categories = append(categories, "ГОСТ ИБ")
+		categories = append(categories, "ИБ")
 	}
-
 	return categories
 }
 
-// ParseGosts парсит таблицу со стандартами
-func (p *GostParser) ParseGosts() ([]Document, error) {
+func (p *GostParser) ParseGosts() error {
 	log.Printf("Парсинг страницы: %s", p.TargetURL)
 
 	resp, err := p.doGet(p.TargetURL)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	doc, err := goquery.NewDocumentFromReader(resp.Body)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	var gosts []Document
 
-	// Ищем все строки таблицы
+	// Ищем все строки таблицы. Пропускаем первую строку (заголовки), проверяя наличие ссылки в 4 ячейке
 	doc.Find("table tbody tr").Each(func(i int, s *goquery.Selection) {
 		cells := s.Find("td")
 		if cells.Length() < 4 {
 			return
 		}
 
-		// Извлекаем данные из ячеек
-		titleCell := cleanText(cells.Eq(1).Text())
-		formCell := cleanText(cells.Eq(2).Text())
-			numberCell := cells.Eq(3)
+		// Извлекаем номер и ссылку из 4 колонки
+		numberCell := cells.Eq(3)
+		link := numberCell.Find("a").First()
+		pdfURL, hasHref := link.Attr("href")
+		numberText := cleanText(link.Text())
 
-			// Извлекаем номер и ссылку на PDF
-			link := numberCell.Find("a").First()
-			pdfURL, hasHref := link.Attr("href")
-			numberText := cleanText(link.Text())
+		// Если это строка заголовков или нет ссылки, пропускаем
+		if !hasHref || pdfURL == "" || numberText == "" {
+			return
+		}
 
-			// Если нет ссылки или номера - пропускаем
-			if !hasHref || pdfURL == "" || numberText == "" {
+		// Извлекаем данные из остальных колонок
+		nameText := cleanText(cells.Eq(1).Text())
+		formText := cleanText(cells.Eq(2).Text())
+
+			if nameText == "" {
 				return
 			}
 
-			// Если нет названия - пропускаем
-			if titleCell == "" {
-				return
-			}
-
-			// Нормализуем номер
-			normalizedNumber := NormalizeGostNumber(numberText)
+			normalizedNumber := strings.ReplaceAll(numberText, " ", "")
 			year := ExtractYear(normalizedNumber)
-
-			// Формируем source_id
-			sourceID := GenerateGostSourceID(formCell, normalizedNumber)
-			if sourceID == "" {
-				return
-			}
+			sourceID := GenerateGostSourceID(formText, normalizedNumber)
 
 			// Формируем полное название
-			fullName := fmt.Sprintf("%s %s %s", formCell, titleCell, normalizedNumber)
-			fullName = cleanText(fullName)
+			fullName := fmt.Sprintf("%s. %s", formText, nameText)
 
-			// Определяем doc_type
-			docType := formCell
+			// Определяем тип документа
+			docType := formText
 			if docType == "" {
-				docType = "ГОСТ"
+				docType = "Стандарт"
 			}
 
-			// Формируем документ
 			gost := Document{
 				SourceID:    sourceID,
 				SourceName:  fullName,
-				ShortName:   fmt.Sprintf("%s %s %s", formCell, titleCell, normalizedNumber),
+				ShortName:   fmt.Sprintf("%s %s", formText, normalizedNumber),
 					Issuer:      "Росстандарт",
-					IssuerCode:  "gost",
+					IssuerCode:  "rosstandart",
 					DocType:     docType,
 					DocNumber:   normalizedNumber,
 					DocDate:     year,
-	IsOutdated:  false,
-	Status:      "действующий",
-	Categories:  ExtractCategories(titleCell),
+					IsOutdated:  false,
+					Status:      "действующий",
+					Categories:  ExtractCategories(nameText),
 					URL:         pdfURL,
-					LastChecked: time.Now(),
 			}
 
 			gosts = append(gosts, gost)
 	})
 
 	log.Printf("Найдено %d стандартов", len(gosts))
-	return gosts, nil
+
+	savedCount := 0
+	skippedCount := 0
+
+	for _, gost := range gosts {
+		if p.UsedIDs[gost.SourceID] {
+			log.Printf("○ Уже в метаданных: %s", gost.SourceID)
+			skippedCount++
+			continue
+		}
+
+		log.Printf("→ Обработка: %s", gost.ShortName)
+
+		filename := gost.SourceID + ".pdf"
+		localPath := filepath.Join(p.DocsDir, filename)
+		gost.LocalPath = localPath
+
+		if _, err := os.Stat(localPath); err != nil {
+			log.Printf("  ↓ Скачивание: %s", filename)
+			if err := p.downloadFileWithRetry(gost.URL, localPath); err != nil {
+				log.Printf("  ✗ Ошибка скачивания: %v", err)
+				continue
+			}
+		} else {
+			log.Printf("  ○ Файл уже существует")
+		}
+
+		hash, _ := hashFile(localPath)
+		gost.Hash = hash
+		gost.Downloaded = true
+		gost.LastChecked = time.Now()
+
+		p.Metadata.Documents = append(p.Metadata.Documents, gost)
+		p.UsedIDs[gost.SourceID] = true
+
+		if err := p.SaveMetadata(); err != nil {
+			log.Printf("  ⚠ Ошибка сохранения метаданных: %v", err)
+		}
+
+		savedCount++
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	log.Printf("\nИтого: добавлено %d, пропущено %d", savedCount, skippedCount)
+	return nil
 }
 
-// ResolveSourceID разрешает коллизии source_id
-func (p *GostParser) ResolveSourceID(baseID string, url string) string {
-	if !p.UsedIDs[baseID] {
-		p.UsedIDs[baseID] = true
-		return baseID
+func (p *GostParser) downloadFileWithRetry(url, destPath string) error {
+	maxRetries := 3
+	for i := 0; i < maxRetries; i++ {
+		err := p.downloadFile(url, destPath)
+		if err == nil {
+			return nil
+		}
+		log.Printf("  ⚠ Ошибка скачивания (попытка %d/%d): %v", i+1, maxRetries, err)
+		if i < maxRetries-1 {
+			time.Sleep(time.Duration(i+1) * 2 * time.Second)
+		}
 	}
-	// Если коллизия - добавляем хеш URL
-	h := sha256.Sum256([]byte(url))
-	suffix := hex.EncodeToString(h[:])[:6]
-	resolved := fmt.Sprintf("%s-%s", baseID, suffix)
-	p.UsedIDs[resolved] = true
-	return resolved
+	return fmt.Errorf("не удалось скачать после %d попыток", maxRetries)
 }
 
 func (p *GostParser) downloadFile(url, destPath string) error {
+	// Если ссылка относительная, добавляем домен
+	if !strings.HasPrefix(url, "http") {
+		url = "https://rst.gov.ru" + url
+	}
+
 	resp, err := p.doGet(url)
 	if err != nil {
 		return err
@@ -346,21 +388,6 @@ func (p *GostParser) downloadFile(url, destPath string) error {
 	return err
 }
 
-func (p *GostParser) downloadFileWithRetry(url, destPath string) error {
-	maxRetries := 3
-	for i := 0; i < maxRetries; i++ {
-		err := p.downloadFile(url, destPath)
-		if err == nil {
-			return nil
-		}
-		log.Printf("  ⚠ Ошибка скачивания (попытка %d/%d): %v", i+1, maxRetries, err)
-		if i < maxRetries-1 {
-			time.Sleep(time.Duration(i+1) * 2 * time.Second)
-		}
-	}
-	return fmt.Errorf("не удалось скачать после %d попыток", maxRetries)
-}
-
 func hashFile(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -372,77 +399,6 @@ func hashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-func (p *GostParser) ProcessAllGosts() error {
-	if err := p.LoadMetadata(); err != nil {
-		return fmt.Errorf("ошибка загрузки метаданных: %v", err)
-	}
-
-	gosts, err := p.ParseGosts()
-	if err != nil {
-		return err
-	}
-
-	savedCount := 0
-	skippedCount := 0
-
-	for _, gost := range gosts {
-		// Разрешаем коллизии source_id
-		sourceID := p.ResolveSourceID(gost.SourceID, gost.URL)
-		gost.SourceID = sourceID
-
-		// Проверяем, есть ли уже в метаданных
-		found := false
-		for i := range p.Metadata.Documents {
-			if p.Metadata.Documents[i].SourceID == sourceID {
-				found = true
-				log.Printf("○ Уже в метаданных: %s", sourceID)
-				skippedCount++
-				break
-			}
-		}
-		if found {
-			continue
-		}
-
-		log.Printf("→ Обработка: %s %s", gost.DocType, gost.DocNumber)
-
-		// Формируем имя файла
-		filename := sourceID + ".pdf"
-		localPath := filepath.Join(p.DocsDir, filename)
-		gost.LocalPath = localPath
-
-		// Скачиваем PDF
-		if _, err := os.Stat(localPath); err != nil {
-			log.Printf("  ↓ Скачивание: %s", filename)
-			if err := p.downloadFileWithRetry(gost.URL, localPath); err != nil {
-				log.Printf("  ✗ Ошибка скачивания: %v", err)
-				continue
-			}
-		} else {
-			log.Printf("  ○ Файл уже существует")
-		}
-
-		// Вычисляем хеш
-		hash, _ := hashFile(localPath)
-		gost.Hash = hash
-		gost.Downloaded = true
-
-		// Добавляем в метаданные
-		p.Metadata.Documents = append(p.Metadata.Documents, gost)
-
-		// Сохраняем после каждого документа
-		if err := p.SaveMetadata(); err != nil {
-			log.Printf("  ⚠ Ошибка сохранения метаданных: %v", err)
-		}
-
-		savedCount++
-		time.Sleep(300 * time.Millisecond)
-	}
-
-	log.Printf("\nИтого: добавлено %d, пропущено %d", savedCount, skippedCount)
-	return nil
 }
 
 func (p *GostParser) RunPythonScript(scriptPath string) error {
@@ -462,6 +418,7 @@ func (p *GostParser) RunPythonScript(scriptPath string) error {
 	cmd.Dir = rootDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+
 	return cmd.Run()
 }
 
@@ -471,19 +428,23 @@ func main() {
 	metadataFile := filepath.Join(currentDir, "metadata.json")
 
 	if err := os.MkdirAll(docsDir, 0755); err != nil {
-		log.Fatalf("Ошибка создания директории: %v", err)
+		log.Fatalf("Ошибка создания директории %s: %v", docsDir, err)
 	}
 
 	parser := NewGostParser(docsDir, metadataFile)
 
 	log.Println("=== Начало обработки ГОСТов по ИБ ===")
-	if err := parser.ProcessAllGosts(); err != nil {
+	if err := parser.LoadMetadata(); err != nil {
+		log.Printf("Не удалось загрузить метаданные: %v", err)
+	}
+
+	if err := parser.ParseGosts(); err != nil {
 		log.Fatalf("Ошибка обработки: %v", err)
 	}
 
-	if err := parser.RunPythonScript("ingest.py"); err != nil {
-		log.Printf("Предупреждение: %v", err)
-	}
+	//if err := parser.RunPythonScript("ingest.py"); err != nil {
+	//	log.Printf("Предупреждение: %v", err)
+	//}
 
 	log.Println("=== Готово! ===")
 }
