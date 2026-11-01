@@ -187,11 +187,36 @@ def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200
     return final_chunks
 
 # Конвертация файлов через anydoc
-# Конвертация файлов через anydoc
 print("\nЭтап 1: Конвертация документов в Markdown...")
 all_md_texts = []
 cache_hits = 0
 cache_misses = 0
+
+def extract_text_from_pdf(file_path):
+    """Пытается извлечь текст напрямую из PDF без OCR"""
+    try:
+        doc = pymupdf.open(str(file_path))
+        full_text = []
+
+        for page in doc:
+            # Извлекаем текст со страницы
+            text = page.get_text()
+            if text.strip():
+                full_text.append(text)
+
+        doc.close()
+
+        if full_text:
+            combined_text = "\n\n".join(full_text)
+            # Проверяем, достаточно ли текста (минимум 100 символов)
+            if len(combined_text) > 100:
+                print("Успешно (текстовый слой PDF)")
+                return combined_text
+
+        return None
+    except Exception as e:
+        print(f"Ошибка извлечения текста: {e}")
+        return None
 
 for file_path in files:
     file_name = file_path.name
@@ -213,7 +238,6 @@ for file_path in files:
 
     cache_misses += 1
 
-    # Кэш не найден — обрабатываем файл
     # Пропускаем уже готовые текстовые форматы
     if file_ext in [".txt", ".md"]:
         try:
@@ -231,8 +255,19 @@ for file_path in files:
 
     print(f"Конвертация: {file_name} ...", end=" ")
 
+    if file_ext == ".pdf":
+        # Попытка прямого считывание текстового слоя pdf
+        md_text = extract_text_from_pdf(file_path)
+        if md_text:
+            # Текст извлечен успешно
+            md_text = f"# {file_name}\n\n" + md_text
+            md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+            all_md_texts.append((file_name, md_text))
+            save_to_cache(source_id, md_text, original_hash)
+            continue
+
     try:
-        # Основная попытка конвертации
+        # Попытка конвертации через anydoc
         md_text = anydoc.to_markdown(str(file_path))
         md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
         if len(md_text) > 100:

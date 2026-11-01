@@ -156,7 +156,7 @@ func isInfoOrLetterType(docType string) bool {
 }
 
 // GenerateSourceID создаёт короткий идентификатор
-// ВАЖНО: для информационных сообщений и писем номер игнорируется, используется дата
+// Для информационных сообщений и писем номер игнорируется, используется дата
 func GenerateSourceID(title string, docDate string) string {
 	s := cleanText(title)
 	s = strings.ToLower(s)
@@ -204,7 +204,7 @@ func GenerateSourceID(title string, docDate string) string {
 	}
 
 	docNumber := ""
-	// Для информационных сообщений и писем НОМЕР НЕ ИЗВЛЕКАЕМ — это служебный код 240/XX/YYYY
+	// Для информационных сообщений и писем используем дату
 	if !isInfoOrLetterType(docType) {
 		patterns := []string{
 			`n\s+([\d\-a-z/]+)`,
@@ -521,7 +521,7 @@ func (p *Parser) ProcessAllDocuments() error {
 		return err
 	}
 
-	// Расширенные исключения (добавлены разные падежи)
+	// Исключения
 	excludeKeywords := []string{
 		"доклад", "ежегодный план", "план инспекционного контроля",
 		"информацию о результатах", "информация о результатах",
