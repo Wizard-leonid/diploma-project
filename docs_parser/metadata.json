@@ -785,9 +785,9 @@
       "doc_type": "Постановление",
       "doc_number": "171",
       "doc_date": "2012-03-03",
-      "is_outdated": false,
+      "is_outdated": true,
       "superseded_by": null,
-      "status": "действующий",
+      "status": "утратил силу",
       "categories": [
         "лицензирование"
       ],
@@ -807,9 +807,9 @@
       "doc_type": "Постановление",
       "doc_number": "79",
       "doc_date": "2012-02-03",
-      "is_outdated": false,
+      "is_outdated": true,
       "superseded_by": null,
-      "status": "действующий",
+      "status": "утратил силу",
       "categories": [
         "лицензирование",
         "ТЗИ"
@@ -5331,6 +5331,31 @@
       "downloaded": true,
       "last_checked": "2026-11-14T12:13:33.939077435+02:00",
       "site_updated": "0001-01-01T00:00:00Z"
+    },
+    {
+      "source_id": "navigator",
+      "source_name": "Справочник-навигатор по нормативной базе информационной безопасности",
+      "short_name": "Справочник-навигатор ИБ",
+      "issuer": "Регулятор ИБ",
+      "issuer_code": "regulator",
+      "doc_type": "Справочник",
+      "doc_number": "",
+      "doc_date": "2026-11-14",
+      "is_outdated": false,
+      "superseded_by": null,
+      "status": "действующий",
+      "categories": [
+        "навигатор",
+        "аббревиатуры",
+        "связи документов",
+        "типичные ошибки"
+      ],
+      "url": "",
+      "local_path": "/home/leonid/ib-project/legal_docs/navigator.md",
+      "hash": "",
+      "downloaded": true,
+      "last_checked": "2026-11-14T15:15:04.261419",
+      "site_updated": "2026-11-14T00:00:00Z"
     }
   ]
 }

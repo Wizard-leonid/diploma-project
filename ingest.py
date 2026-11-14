@@ -54,7 +54,7 @@ def get_cached_md(source_id: str, original_hash: str) -> str | None:
             cached_hash = f.read().strip()
 
         if cached_hash == original_hash:
-            # Хэш совпадает — используем кэш
+            # Хэш совпадает - используем кэш
             with open(md_cache_path, 'r', encoding='utf-8') as f:
                 return f.read()
 
@@ -74,7 +74,7 @@ def save_to_cache(source_id: str, md_text: str, original_hash: str):
 def sanitize_metadata(meta: dict) -> dict:
     """
     Гарантирует, что метаданные соответствуют требованиям ChromaDB:
-    - Все значения — str, int, float, bool или непустой список строк
+    - Все значения - str, int, float, bool или непустой список строк
     - 'categories' всегда непустой список
     """
     sanitized = {}
@@ -164,7 +164,7 @@ print("Загрузка метаданных документов...")
 docs_metadata = load_document_metadata()
 
 # ОТЛАДКА: проверяем, загрузились ли метаданные
-print(f"\n🔍 ОТЛАДКА: Загружено {len(docs_metadata)} документов с метаданными")
+print(f"\n[ОТЛАДКА] Загружено {len(docs_metadata)} документов с метаданными")
 if docs_metadata:
     # Показываем первые 3 примера
     for i, (sid, meta) in enumerate(list(docs_metadata.items())[:3]):
@@ -172,7 +172,7 @@ if docs_metadata:
         print(f"      - doc_number: {meta.get('doc_number', 'ПУСТО')}")
         print(f"      - short_name: {meta.get('short_name', 'ПУСТО')}")
 else:
-    print("   ⚠️ ВНИМАНИЕ: Методанные НЕ ЗАГРУЖЕНЫ!")
+    print("   [!] ВНИМАНИЕ: Метаданные НЕ ЗАГРУЖЕНЫ!")
     print(f"   Проверяем путь: {Path('./docs_parser/metadata.json').absolute()}")
     print(f"   Файл существует: {Path('./docs_parser/metadata.json').exists()}")
 
@@ -191,6 +191,46 @@ files = list(Path(DOCS_DIR).glob("*"))
 if not files:
     print(f"Папка {DOCS_DIR} пуста. Положите туда файлы (.pdf, .doc, .docx, .rtf и т.д.)")
     exit(1)
+
+
+def is_chunk_meaningful(text: str, min_length: int = 100) -> bool:
+    """
+    Проверяет, содержит ли чанк осмысленное содержание.
+    Отфильтровывает:
+    - Слишком короткие чанки (< min_length символов)
+    - Чанки, состоящие только из имён файлов (# filename.pdf)
+    - Чанки без осмысленных слов (только цифры, пунктуация, спецсимволы, hex-дампы)
+    """
+    stripped = text.strip()
+    if len(stripped) < min_length:
+        return False
+
+    # Проверяем, не является ли чанк просто именем файла
+    lines = stripped.split('\n')
+    non_empty_lines = [l.strip() for l in lines if l.strip()]
+
+    # Если все строки - это заголовки с именами файлов (# *.pdf, # *.doc и т.д.)
+    file_pattern = re.compile(r'^#+\s+[\w\-]+\.\w+$', re.IGNORECASE)
+    if non_empty_lines and all(file_pattern.match(line) for line in non_empty_lines):
+        return False
+
+    # Проверяем наличие осмысленных слов
+    # Русские слова длиной >= 3 символов
+    russian_words = re.findall(r'[а-яё]{3,}', text.lower())
+    # Латинские слова длиной >= 5 символов (чтобы отсечь аббревиатуры типа PDF, DOC)
+    latin_words = re.findall(r'[a-z]{5,}', text.lower())
+
+    # Если есть хотя бы одно русское слово - чанк осмысленный
+    if russian_words:
+        return True
+
+    # Если нет русских слов, но есть длинные латинские слова - тоже осмысленный
+    # (для англоязычных технических документов)
+    if latin_words:
+        return True
+
+    # Если нет ни русских, ни латинских слов - только цифры и спецсимволы (hex-дампы)
+    return False
 
 
 def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200) -> list[str]:
@@ -441,8 +481,16 @@ for file_name, md_text in all_md_texts:
     # Разбиваем на чанки
     chunks = legal_recursive_chunker(md_text, max_chars=4000, overlap=200)
 
+    # Фильтруем пустые/бессмысленные чанки
+    meaningful_chunks = []
+    for chunk in chunks:
+        if is_chunk_meaningful(chunk):
+            meaningful_chunks.append(chunk)
+        else:
+            print(f"  [--] Пропущен пустой чанк из {file_name} ({len(chunk)} символов)")
+
     # Добавляем чанки в базу вместе с метаданными
-    for i, chunk in enumerate(chunks):
+    for i, chunk in enumerate(meaningful_chunks):
         raw_meta = {
             'source_id': source_id,
             'source_name': doc_meta.get('source_name', file_name),
