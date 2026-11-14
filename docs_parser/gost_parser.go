@@ -148,7 +148,7 @@ func GenerateGostSourceID(form, number string) string {
 				form = "gost-r-iso"
 			case "гост исо", "гост-исо":
 				form = "gost-iso-iec"
-			case "гост р":
+			case "гост р", "гостр", "гост-р":
 				form = "gost-r"
 			case "гост":
 				form = "gost"
@@ -269,6 +269,17 @@ func (p *GostParser) ParseGosts() error {
 			}
 
 			normalizedNumber := strings.ReplaceAll(numberText, " ", "")
+
+			// В графе номера иногда приходит «ГОСТ 34.14-2025» целиком.
+			// Обозначение уже есть в форме, поэтому префикс срезаем - иначе
+			// на один стандарт получается два разных id и файл качается дважды
+			rePrefix := regexp.MustCompile(`(?i)^гост(\s*р)?[\s\-]*`)
+			normalizedNumber = rePrefix.ReplaceAllString(normalizedNumber, "")
+
+			if normalizedNumber == "" {
+				return
+			}
+
 			year := ExtractYear(normalizedNumber)
 			sourceID := GenerateGostSourceID(formText, normalizedNumber)
 

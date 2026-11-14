@@ -54,26 +54,34 @@ func main() {
 	}
 
 	// 1. Парсер ФСТЭК
-	log.Println("\n[1/3] Обработка документов ФСТЭК...")
+	log.Println("\n[1/4] Обработка документов ФСТЭК...")
 	fstecBin := filepath.Join(binDir, "fstec-parser")
 	if err := runBinary(fstecBin); err != nil {
-		log.Fatalf("❌ Ошибка в fstec-parser: %v", err)
+		log.Fatalf("⚠ Ошибка в fstec-parser: %v", err)
 	}
-	log.Println("✅ Документы ФСТЭК успешно обработаны.")
+	log.Println("✓ Документы ФСТЭК успешно обработаны.")
 
 	// 2. Парсер ГОСТов
-	log.Println("\n[2/3] Обработка документов ГОСТ...")
+	log.Println("\n[2/4] Обработка документов ГОСТ...")
 	gostBin := filepath.Join(binDir, "gost-parser")
 	if err := runBinary(gostBin); err != nil {
-		log.Fatalf("❌ Ошибка в gost-parser: %v", err)
+		log.Fatalf("⚠ Ошибка в gost-parser: %v", err)
 	}
-	log.Println("✅ Документы ГОСТ успешно обработаны.")
+	log.Println("✓ Документы ГОСТ успешно обработаны.")
 
-	// 3. Python-скрипт ingest.py
-	log.Println("\n[3/3] Обновление векторной базы данных (ingest.py)...")
+	// 3. Парсер ФСБ
+	log.Println("\n[3/4] Обработка документов ФСБ...")
+	fsbBin := filepath.Join(binDir, "fsb-parser")
+	if err := runBinary(fsbBin); err != nil {
+		log.Fatalf("⚠ Ошибка в fsb-parser: %v", err)
+	}
+	log.Println("✓ Документы ФСБ успешно обработаны.")
+
+	// 4. Python-скрипт ingest.py
+	log.Println("\n[4/4] Обновление векторной базы данных (ingest.py)...")
 	ingestScript := filepath.Join(rootDir, "ingest.py")
 	if _, err := os.Stat(ingestScript); os.IsNotExist(err) {
-		log.Fatalf("❌ Скрипт ingest.py не найден по пути: %s", ingestScript)
+		log.Fatalf("⚠ Скрипт ingest.py не найден по пути: %s", ingestScript)
 	}
 
 	// Определяем интерпретатор Python
@@ -88,9 +96,9 @@ func main() {
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		log.Fatalf("❌ Ошибка выполнения ingest.py: %v", err)
+		log.Fatalf("⚠ Ошибка выполнения ingest.py: %v", err)
 	}
-	log.Println("✅ Векторная база данных успешно обновлена.")
+	log.Println("Векторная база данных успешно обновлена.")
 
 	log.Println("==================================================")
 	log.Println("Все этапы завершены успешно!")

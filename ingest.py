@@ -71,6 +71,42 @@ def save_to_cache(source_id: str, md_text: str, original_hash: str):
     with open(hash_cache_path, 'w', encoding='utf-8') as f:
         f.write(original_hash)
 
+def sanitize_metadata(meta: dict) -> dict:
+    """
+    Гарантирует, что метаданные соответствуют требованиям ChromaDB:
+    - Все значения — str, int, float, bool или непустой список строк
+    - 'categories' всегда непустой список
+    """
+    sanitized = {}
+    for key, value in meta.items():
+        # Пропускаем None
+        if value is None:
+            continue
+
+        # Специальная обработка для categories
+        if key == 'categories':
+            if not value or not isinstance(value, list):
+                sanitized[key] = ['общее']
+            else:
+                # ChromaDB требует непустой список строк
+                cleaned = [str(c).strip() for c in value if str(c).strip()]
+                sanitized[key] = cleaned if cleaned else ['общее']
+            continue
+
+        # Пропускаем вложенные словари/списки (кроме categories)
+        if isinstance(value, (dict, list)):
+            continue
+
+        # Оставляем только примитивные типы
+        if isinstance(value, (str, int, float, bool)):
+            sanitized[key] = value
+
+    # Гарантируем обязательные поля
+    sanitized.setdefault('source_id', 'unknown')
+    sanitized.setdefault('categories', ['общее'])
+
+    return sanitized
+
 def load_document_metadata():
     """Загружает метаданные из metadata.json и outdated.json"""
     metadata_file = Path("./docs_parser/metadata.json")
@@ -127,6 +163,19 @@ def get_source_id_from_filename(filename):
 print("Загрузка метаданных документов...")
 docs_metadata = load_document_metadata()
 
+# ОТЛАДКА: проверяем, загрузились ли метаданные
+print(f"\n🔍 ОТЛАДКА: Загружено {len(docs_metadata)} документов с метаданными")
+if docs_metadata:
+    # Показываем первые 3 примера
+    for i, (sid, meta) in enumerate(list(docs_metadata.items())[:3]):
+        print(f"   Пример {i+1}: {sid}")
+        print(f"      - doc_number: {meta.get('doc_number', 'ПУСТО')}")
+        print(f"      - short_name: {meta.get('short_name', 'ПУСТО')}")
+else:
+    print("   ⚠️ ВНИМАНИЕ: Методанные НЕ ЗАГРУЖЕНЫ!")
+    print(f"   Проверяем путь: {Path('./docs_parser/metadata.json').absolute()}")
+    print(f"   Файл существует: {Path('./docs_parser/metadata.json').exists()}")
+
 print("Запуск гибридной индексации...")
 
 print("Инициализация локального OCR (EasyOCR на PyTorch)...")
@@ -152,9 +201,9 @@ def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200
     # Сначала режем по заголовкам (Статья, Глава, Раздел, #)
     header_pattern = r'(?m)(?=^#{1,6}\s|^Статья\s+|^Глава\s+|^Раздел\s+)'
     initial_chunks = re.split(header_pattern, text)
-    
+
     final_chunks = []
-    
+
     # Сепараторы для рекурсивного дробления (от самого крупного к мелкому)
     separators = [
         "\n\n", # Абзацы
@@ -164,26 +213,26 @@ def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200
         ", ",   # Запятая
         " "     # Пробел
     ]
-    
+
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=max_chars,
         chunk_overlap=overlap,
         length_function=len,
         separators=separators
     )
-    
+
     for chunk in initial_chunks:
         chunk = chunk.strip()
         if len(chunk) < 100:
             continue
-            
+
         if len(chunk) <= max_chars:
             final_chunks.append(chunk)
         else:
             # Если чанк огромный, рекурсивно режем его по сепараторам
             sub_chunks = splitter.split_text(chunk)
             final_chunks.extend(sub_chunks)
-            
+
     return final_chunks
 
 def is_text_valid(text: str, min_length: int = 200) -> bool:
@@ -394,25 +443,28 @@ for file_name, md_text in all_md_texts:
 
     # Добавляем чанки в базу вместе с метаданными
     for i, chunk in enumerate(chunks):
+        raw_meta = {
+            'source_id': source_id,
+            'source_name': doc_meta.get('source_name', file_name),
+            'short_name': doc_meta.get('short_name', source_id),
+            'issuer': doc_meta.get('issuer', 'Неизвестно'),
+            'issuer_code': doc_meta.get('issuer_code', 'unknown'),
+            'doc_type': doc_meta.get('doc_type', 'Неизвестно'),
+            'doc_number': doc_meta.get('doc_number', ''),
+            'doc_date': doc_meta.get('doc_date', ''),
+            'is_outdated': doc_meta.get('is_outdated', False),
+            'superseded_by': doc_meta.get('superseded_by', ''),
+            'status': doc_meta.get('status', 'неизвестно'),
+            'outdated_reason': doc_meta.get('outdated_reason', ''),
+            'outdated_date': doc_meta.get('outdated_date', ''),
+            'categories': doc_meta.get('categories', []),
+            'url': doc_meta.get('url', ''),
+            'chunk_type': 'text',
+            'chunk_index': i
+        }
         all_documents.append(Document(
             page_content=chunk,
-            metadata={
-                'source_id': source_id,
-                'source_name': doc_meta.get('source_name', file_name),
-                'short_name': doc_meta.get('short_name', source_id),
-                'issuer': doc_meta.get('issuer', 'Неизвестно'),
-                'issuer_code': doc_meta.get('issuer_code', 'unknown'),
-                'doc_type': doc_meta.get('doc_type', 'Неизвестно'),
-                'doc_number': doc_meta.get('doc_number', ''),
-                'doc_date': doc_meta.get('doc_date', ''),
-                'is_outdated': doc_meta.get('is_outdated', False),
-                'superseded_by': doc_meta.get('superseded_by', ''),
-                'status': doc_meta.get('status', 'неизвестно'),
-                'outdated_reason': doc_meta.get('outdated_reason', ''),
-                'outdated_date': doc_meta.get('outdated_date', ''),
-                'categories': doc_meta.get('categories', []),
-                'url': doc_meta.get('url', '')
-            }
+            metadata=sanitize_metadata(raw_meta)
         ))
 
 print(f" Всего создано {len(all_documents)} безопасных чанков.")

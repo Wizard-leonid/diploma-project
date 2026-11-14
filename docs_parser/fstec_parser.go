@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -204,8 +205,76 @@ func isInfoOrLetterType(docType string) bool {
 	return docType == "info" || docType == "letter"
 }
 
+// Что на сайте ФСТЭК относится к «жизни ведомства», а не к праву:
+// отчёты, планы проверок, результаты мониторинга, декларации и прочее.
+// Консультанту такие файлы в базе знаний только мешают.
+//
+// Проверяем группами слов: документ считается лишним, если в названии есть
+// все слова группы.
+var junkKeywordGroups = [][]string{
+	{"отчет"},
+	{"отчёт"},
+	{"доклад"},
+	{"обзор", "правоприменительн"},
+	{"программ", "профилактик"},
+	{"ежегодный план"},
+	{"план инспекционного контроля"},
+	{"план проведения"},
+	{"план работы"},
+	{"план мероприятий"},
+	{"план-график"},
+	{"информация о результатах"},
+	{"информацию о результатах"},
+	{"результаты мониторинга"},
+	{"результаты деятельности"},
+	{"публичная декларация"},
+	{"декларация целей"},
+	{"сведения о доходах"},
+	{"ваканси"},
+}
+
+// Типы документов, которые тоже не особо нужны. Информационные сообщения и письма -
+// это новости про истекающие сертификаты и уязвимости в конкретных продуктах,
+// а перечни - справочные списки оборудования и бумаг для лицензии.
+var junkDocTypes = []string{
+	"информационное сообщение",
+	"информационное письмо",
+	"сводный информационный документ",
+	"перечень",
+}
+
+// junkReason объясняет, почему документ не нужен консультанту.
+// Пустая строка означает «документ нужен, качаем».
+func junkReason(title, docType string) string {
+	t := strings.ToLower(title)
+	d := strings.ToLower(docType)
+
+	for _, tp := range junkDocTypes {
+		if strings.Contains(d, tp) {
+			return "тип: " + tp
+		}
+	}
+
+	for _, group := range junkKeywordGroups {
+		found := true
+		for _, kw := range group {
+			if !strings.Contains(t, kw) {
+				found = false
+				break
+			}
+		}
+		if found {
+			return "в названии: «" + strings.Join(group, " + ") + "»"
+		}
+	}
+
+	return ""
+}
+
 // GenerateSourceID создаёт короткий идентификатор
 // Для информационных сообщений и писем номер игнорируется, используется дата
+// Хоть теперь они и не загружаются, это можно изменить, так как этот функционал
+// вынесен в отдельный блок внутри junkReason
 func GenerateSourceID(title string, docDate string) string {
 	s := cleanText(title)
 	s = strings.ToLower(s)
@@ -261,9 +330,10 @@ func GenerateSourceID(title string, docDate string) string {
 
 // ResolveSourceID разрешает коллизии source_id с учётом даты документа
 // Приоритет:
-// 1. Если baseID свободен — используем его
+// 1. Если baseID свободен - используем его
 // 2. Если занят документом с другой датой - добавляем дату
 // 3. Если занят документом с такой же датой - добавляем короткий хеш URL
+// Как правило 2 и 3 случаи актуальны для информ. сообщений
 func (p *Parser) ResolveSourceID(baseID string, docDate string, url string) string {
 	if p.usedSourceIDs[baseID] == 0 {
 		p.usedSourceIDs[baseID] = 1
@@ -531,14 +601,7 @@ func (p *Parser) ProcessAllDocuments() error {
 		return err
 	}
 
-	// Исключения
-	excludeKeywords := []string{
-		"доклад", "ежегодный план", "план инспекционного контроля",
-		"информацию о результатах", "информация о результатах",
-		"выписка из", "результаты мониторинга", "план проведения",
-	}
-
-	savedCount, skippedCount := 0, 0
+	savedCount, skippedCount, junkCount := 0, 0, 0
 
 	doc.Find(".mwall-item").Each(func(i int, s *goquery.Selection) {
 		shortTitle := cleanText(s.Find(".mwall-title a").Text())
@@ -555,12 +618,11 @@ func (p *Parser) ProcessAllDocuments() error {
 			fullName = shortTitle + ". " + desc
 		}
 
-		titleLower := strings.ToLower(fullName)
-		for _, kw := range excludeKeywords {
-			if strings.Contains(titleLower, kw) {
-				log.Printf("⊘ Исключено: %s", shortTitle)
-				return
-			}
+		// Отсекаем отчёты, планы и прочую не нормативную информацию
+		if reason := junkReason(fullName, ExtractDocType(fullName)); reason != "" {
+			log.Printf("⊘ Пропущено (%s): %s", reason, shortTitle)
+			junkCount++
+			return
 		}
 
 		docDateStr := ExtractDocDate(shortTitle)
@@ -645,7 +707,7 @@ func (p *Parser) ProcessAllDocuments() error {
 				return
 			}
 
-			log.Printf("  ! Хеш отличается — это другой документ. Используем id: %s", sourceID)
+			log.Printf("  ! Хеш отличается - это другой документ. Используем id: %s", sourceID)
 			localPath = filepath.Join(p.DocsDir, sourceID+".pdf")
 
 			// Перемещаем временный файл в итоговый
@@ -715,7 +777,7 @@ func (p *Parser) ProcessAllDocuments() error {
 		time.Sleep(300 * time.Millisecond)
 	})
 
-	log.Printf("\nИтого: добавлено %d, пропущено %d", savedCount, skippedCount)
+	log.Printf("\nИтого: добавлено %d, пропущено %d, отсеяно как не нужное %d", savedCount, skippedCount, junkCount)
 	return nil
 }
 
@@ -725,6 +787,67 @@ func (p *Parser) checkSuperseded(sourceID string) *string {
 			return &od.SupersededBy
 		}
 	}
+	return nil
+}
+
+// pruneJunk чистит то, что уже успело скачаться раньше: убирает записи
+// из metadata.json и сами файлы. dryRun=true - только показать список.
+// Удаляем только файлы внутри legal_docs, чтобы случайно
+// не снести что-то по кривому пути из метаданных.
+// Предполагается использование как модуля go run ftsec_parser.go -prune=apply
+func (p *Parser) pruneJunk(dryRun bool) error {
+	if err := p.LoadMetadata(); err != nil {
+		return err
+	}
+
+	docsRoot, err := filepath.Abs(p.DocsDir)
+	if err != nil {
+		return err
+	}
+
+	kept := make([]Document, 0, len(p.Metadata.Documents))
+	removed := 0
+
+	for _, doc := range p.Metadata.Documents {
+		reason := junkReason(doc.ShortName+" "+doc.SourceName, doc.DocType)
+		if reason == "" {
+			kept = append(kept, doc)
+			continue
+		}
+
+		removed++
+
+		if dryRun {
+			log.Printf("⊘ [dry-run] %s - %s", doc.SourceID, reason)
+			kept = append(kept, doc)
+			continue
+		}
+
+		if doc.LocalPath != "" {
+			absPath, absErr := filepath.Abs(doc.LocalPath)
+			if absErr == nil && strings.HasPrefix(absPath, docsRoot) {
+				if rmErr := os.Remove(absPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					log.Printf("  ⚠ Не удалось удалить файл %s: %v", absPath, rmErr)
+				}
+			} else {
+				log.Printf("  ⚠ Файл вне legal_docs, не трогаем: %s", doc.LocalPath)
+			}
+		}
+
+		log.Printf("⊘ Удалено: %s - %s", doc.SourceID, reason)
+	}
+
+	if dryRun {
+		log.Printf("\nК удалению: %d из %d. Запусти с -prune=apply, чтобы удалить по-настоящему.", removed, len(p.Metadata.Documents))
+		return nil
+	}
+
+	p.Metadata.Documents = kept
+	if err := p.SaveMetadata(); err != nil {
+		return err
+	}
+
+	log.Printf("\nУдалено: %d, осталось: %d", removed, len(kept))
 	return nil
 }
 
@@ -753,11 +876,23 @@ func main() {
 	docsDir := filepath.Join(currentDir, "..", "legal_docs")
 	metadataFile := filepath.Join(currentDir, "metadata.json")
 
+	// Флаг для разовой чистки: dry - посмотреть список, apply - удалить
+	pruneMode := flag.String("prune", "", "чистка уже скачанного: dry - показать, apply - удалить")
+	flag.Parse()
+
 	if err := os.MkdirAll(docsDir, 0755); err != nil {
 		log.Fatalf("Ошибка создания директории: %v", err)
 	}
 
 	parser := NewParser(docsDir, metadataFile)
+
+	if *pruneMode != "" {
+		log.Printf("=== Режим очистки (%s) ===", *pruneMode)
+		if err := parser.pruneJunk(*pruneMode != "apply"); err != nil {
+			log.Fatalf("Ошибка очистки: %v", err)
+		}
+		return
+	}
 
 	log.Println("=== Начало обработки документов ФСТЭК ===")
 	if err := parser.ProcessAllDocuments(); err != nil {

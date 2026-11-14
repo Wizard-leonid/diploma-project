@@ -8,6 +8,10 @@ import os
 # Конфигурация
 st.set_page_config(page_title="Документы", page_icon="📚", layout="wide")
 
+# Инициализация лимита отображения в сессии
+if "display_limit" not in st.session_state:
+    st.session_state.display_limit = 20  # Показываем по 20 документов за раз
+
 # CSS
 st.markdown("""
 <style>
@@ -85,29 +89,17 @@ ISSUER_COLORS = {
     'government': {'bg': '#ef4444', 'text': 'white', 'icon': '🏛️', 'name': 'Правительство РФ'},
     'rf': {'bg': '#10b981', 'text': 'white', 'icon': '⚖️', 'name': 'Российская Федерация'},
     'president': {'bg': '#f59e0b', 'text': 'white', 'icon': '👑', 'name': 'Президент РФ'},
+    'rosstandart': {'bg': '#8b5cf6', 'text': 'white', 'icon': '📏', 'name': 'Росстандарт'},
     'unknown': {'bg': '#6b7280', 'text': 'white', 'icon': '📄', 'name': 'Неизвестно'}
 }
 
 DOC_TYPE_ICONS = {
-    'ФЗ': '⚖️',
-    'Закон РФ': '⚖️',
-    'Приказ': '📋',
-    'Постановление': '📜',
-    'Указ': '👑',
-    'РД': '📗',
-    'Руководящий документ': '📗',
-    'Методический документ': '📘',
-    'Информационное сообщение': '📢',
-    'Информационное письмо': '✉️',
-    'Перечень': '📑',
-    'Порядок': '📊',
-    'Правила': '📐',
-    'Рекомендации': '💡',
-    'Решение': '✅',
-    'Требования': '🔒',
-    'Базовая модель': '🎯',
-    'Документ': '📄',
-    'ГОСТ': '📏'
+    'ФЗ': '⚖️', 'Закон РФ': '⚖️', 'Приказ': '📋', 'Постановление': '📜',
+    'Указ': '👑', 'РД': '📗', 'Руководящий документ': '📗',
+    'Методический документ': '📘', 'Информационное сообщение': '📢',
+    'Информационное письмо': '✉️', 'Перечень': '📑', 'Порядок': '📊',
+    'Правила': '📐', 'Рекомендации': '💡', 'Решение': '✅',
+    'Требования': '🔒', 'Базовая модель': '🎯', 'Документ': '📄', 'ГОСТ': '📏'
 }
 
 def get_doc_badge(meta):
@@ -258,13 +250,20 @@ elif sort_order == "По имени (А-Я)":
 elif sort_order == "По имени (Я-А)":
     filtered_sources.sort(key=lambda x: docs_by_source[x]['metadata'].get('short_name', ''), reverse=True)
 
+# Если фильтры изменились и документов стало меньше текущего лимита, сбрасываем лимит
+if len(filtered_sources) < st.session_state.display_limit and st.session_state.display_limit > 20:
+    st.session_state.display_limit = 20
+
+# === ПАГИНАЦИЯ: Берём только часть документов для отображения ===
+display_sources = filtered_sources[:st.session_state.display_limit]
+
 # Список документов
 if not filtered_sources:
     st.warning("📭 Документы не найдены")
 else:
-    st.markdown(f"### Найдено документов: {len(filtered_sources)}")
+    st.markdown(f"### Показано {len(display_sources)} из {len(filtered_sources)} документов")
 
-    for source_id in filtered_sources:
+    for source_id in display_sources:
         doc_data = docs_by_source[source_id]
         meta = doc_data['metadata']
         chunks = doc_data['chunks']
@@ -295,7 +294,7 @@ else:
                 st.markdown(f"**Категории:** {', '.join(meta.get('categories', []))}")
 
             if meta.get('url'):
-                st.markdown(f"**URL:** [Открыть на сайте ФСТЭК]({meta.get('url')})")
+                st.markdown(f"**URL:** [Открыть на сайте]({meta.get('url')})")
 
             # Предупреждение об устаревании
             if is_outdated:
@@ -320,22 +319,32 @@ else:
                     st.markdown(f'<div class="chunk-content">{chunk["content"]}</div>', unsafe_allow_html=True)
 
             else:
-                # Показ PDF на случай формул и таблиц
+                # Показ PDF
                 pdf_path = Path(f"./legal_docs/{source_id}.pdf")
 
                 if pdf_path.exists():
-                    # Проверяем размер файла
                     file_size_mb = pdf_path.stat().st_size / (1024 * 1024)
                     st.info(f"📄 Размер файла: {file_size_mb:.2f} МБ")
-
-                    # Встроенный PDF-ридер Streamlit, был загружен дополнительно через uv
                     try:
                         with open(pdf_path, "rb") as f:
                             st.pdf(f.read(), height=800)
                     except AttributeError:
-                        # Fallback
-                        st.warning("⚠️ Встроенный PDF-ридер недоступен. Используйте внешнее приложение.")
+                        st.warning("⚠️ Встроенный PDF-ридер недоступен.")
                         st.markdown(f"[📥 Скачать PDF](./legal_docs/{source_id}.pdf)")
                 else:
                     st.error(f"❌ PDF файл не найден: {pdf_path}")
-                    st.info("💡 Убедитесь, что файл существует в папке legal_docs/ с именем {source_id}.pdf")
+
+    st.markdown("---")
+
+    # === УПРАВЛЕНИЕ ПАГИНАЦИЕЙ ===
+    cols = st.columns([1, 2, 1])
+    with cols[1]:
+        if st.session_state.display_limit < len(filtered_sources):
+            if st.button("📄 Показать ещё 20 документов", use_container_width=True):
+                st.session_state.display_limit += 20
+                st.rerun()
+        else:
+            if len(filtered_sources) > 20:
+                if st.button("🔄 Сбросить и показать первые 20", use_container_width=True):
+                    st.session_state.display_limit = 20
+                    st.rerun()
