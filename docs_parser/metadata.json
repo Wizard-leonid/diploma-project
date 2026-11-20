@@ -5356,6 +5356,29 @@
       "downloaded": true,
       "last_checked": "2026-11-14T15:15:04.261419",
       "site_updated": "2026-11-14T00:00:00Z"
+    },
+    {
+      "source_id": "internal-document-402de173",
+      "source_name": "Forma otche 776 ta po praktike dlya 4 5 kursov KB",
+      "short_name": "Forma_otcheta",
+      "issuer": "Внутренний документ",
+      "issuer_code": "internal",
+      "doc_type": "Регламент",
+      "doc_number": "776",
+      "doc_date": "",
+      "is_outdated": false,
+      "superseded_by": null,
+      "status": "действующий",
+      "categories": [
+        "внутренний документ"
+      ],
+      "url": "",
+      "local_path": "/home/leonid/ib-project/legal_docs/internal-document-402de173.doc",
+      "hash": "743ddad0f7ecd56486a84bb88cce83216675df6c7fc9c16c7d15367ca3ac4b47",
+      "downloaded": true,
+      "last_checked": "2026-11-20T18:31:53+02:00",
+      "site_updated": "",
+      "is_internal": true
     }
   ]
 }

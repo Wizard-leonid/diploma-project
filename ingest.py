@@ -3,6 +3,7 @@ import re
 import json
 import anydoc
 import torch
+from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
 from langchain_core.documents import Document
@@ -17,6 +18,7 @@ import shutil
 import hashlib
 
 db_path = Path(__file__).resolve().parent / "chroma_db_legal_advanced"
+manifest_path = db_path / "indexed_manifest.json"
 
 if db_path.exists():
     shutil.rmtree(db_path)
@@ -187,7 +189,8 @@ print("   OCR готов. PyTorch сам выберет GPU или CPU.")
 DOCS_DIR = "./legal_docs"
 os.makedirs(DOCS_DIR, exist_ok=True)
 
-files = list(Path(DOCS_DIR).glob("*"))
+# Только файлы: подкаталог в legal_docs ломал хэширование на open(каталог).
+files = [path for path in sorted(Path(DOCS_DIR).glob("*")) if path.is_file()]
 if not files:
     print(f"Папка {DOCS_DIR} пуста. Положите туда файлы (.pdf, .doc, .docx, .rtf и т.д.)")
     exit(1)
@@ -507,6 +510,7 @@ for file_name, md_text in all_md_texts:
             'outdated_date': doc_meta.get('outdated_date', ''),
             'categories': doc_meta.get('categories', []),
             'url': doc_meta.get('url', ''),
+            'is_internal': doc_meta.get('is_internal', False),
             'chunk_type': 'text',
             'chunk_index': i
         }
@@ -568,7 +572,31 @@ for i in range(BATCH_SIZE, total_docs, BATCH_SIZE):
 
     print(f"    Партия {batch_num} завершена")
 
+# Манифест индексации: какие документы и с какими хешами лежат в базе.
+# Нужен странице внутренних документов, чтобы показывать статус без загрузки Chroma.
+indexed_documents = {}
+for file_name, _ in all_md_texts:
+    source_id = get_source_id_from_filename(file_name)
+    document_meta = docs_metadata.get(source_id, {})
+    indexed_documents[source_id] = {
+        'hash': document_meta.get('hash', ''),
+        'is_internal': bool(document_meta.get('is_internal'))
+    }
+
+with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+    json.dump(
+        {
+            "indexed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "generator": "ingest.py",
+            "documents": indexed_documents
+        },
+        manifest_file,
+        ensure_ascii=False,
+        indent=2
+    )
+
 print(f"\nИНДЕКСАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
 print(f"   Обработано файлов: {len(all_md_texts)}")
 print(f"   Создано чанков: {len(all_documents)}")
 print(f"   База сохранена в: ./chroma_db_legal_advanced")
+print(f"   Манифест индексации: {manifest_path}")
