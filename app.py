@@ -749,6 +749,16 @@ with st.sidebar:
         help="Сколько последних сообщений учитывать в контексте"
     )
 
+    # Диагностика
+    st.subheader("🛠 Диагностика")
+    st.checkbox(
+        "Показать диагностику",
+        key="show_diagnostics",
+        help="Служебные сообщения о работе поиска: какой документ выбран, "
+             "сколько фрагментов загружено, что найдено в вопросе. "
+             "Обычному пользователю они не нужны."
+    )
+
     # Закрепление документа
     st.subheader("📌 Закреплённый документ")
     if st.session_state.get("pinned_document"):
@@ -856,6 +866,17 @@ for message in st.session_state.messages:
                     st.markdown("---")
                     st.text(source['content'])
 
+def show_debug_info(message: str) -> None:
+    """Служебное сообщение о работе конвейера поиска.
+
+    Показывается только при включённой диагностике в сайдбаре. Обычному
+    пользователю эти строки не нужны, а при защите работы они наглядно
+    показывают, какой документ выбран и сколько фрагментов загружено.
+    """
+    if st.session_state.get("show_diagnostics"):
+        st.caption(message)
+
+
 # Генерация ответа + агент
 if prompt_text := st.chat_input("Задайте вопрос по нормативным документам..."):
     st.session_state.messages.append({"role": "user", "content": prompt_text})
@@ -901,11 +922,11 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                 context = format_docs(reranked_docs)
 
             if len(docs) < 3:
-                st.info("🔍 Расширяю поиск...")
+                show_debug_info("🔍 Расширяю поиск...")
                 expanded_docs = db.similarity_search(prompt_text, k=15)
                 if expanded_docs:
                     docs = expanded_docs
-                    st.info(f"✅ Найдено {len(docs)} дополнительных фрагментов")
+                    show_debug_info(f"✅ Найдено {len(docs)} дополнительных фрагментов")
 
             # 2. Агентная проверка
             with st.spinner("🤖 Анализирую запрос..."):
@@ -916,14 +937,14 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
 
                 # Если документ закреплён - добавляем его
                 if pinned_doc:
-                    st.write(f"📌 **Используем закреплённый документ:** {pinned_doc}")
+                    show_debug_info(f"📌 Используем закреплённый документ: {pinned_doc}")
                     all_matched_docs.append(pinned_doc)
 
                 # Ищем дополнительные документы по числам из вопроса
                 additional_doc = find_best_matching_doc(prompt_text, available_docs, llm)
 
                 if additional_doc and additional_doc not in all_matched_docs:
-                    st.write(f"🎯 **Найден дополнительный документ:** {additional_doc}")
+                    show_debug_info(f"🎯 Найден дополнительный документ: {additional_doc}")
                     all_matched_docs.append(additional_doc)
 
                 # Загружаем все найденные документы
@@ -941,27 +962,27 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                                 avg_score = sum(scores) / len(scores) if scores else 0
                                 if avg_score >= 0.25:
                                     all_chunks.extend(selected_chunks)
-                                    st.info(f"✅ Загружен {doc_id} ({len(selected_chunks)} фрагментов)")
+                                    show_debug_info(f"✅ Загружен {doc_id} ({len(selected_chunks)} фрагментов)")
 
                     if all_chunks:
                         full_doc_context = format_docs(all_chunks, max_chars=12000)
                         context = full_doc_context
                 else:
-                    st.write("🔍 **Конкретный документ не упоминается, использую обычный RAG**")
+                    show_debug_info("🔍 Конкретный документ не упоминается, использую обычный RAG")
 
                 # 2.1. Проверка на устаревшие документы
                 metadata, outdated_data = load_metadata_and_outdated()
                 outdated_in_question = find_outdated_docs_in_question(prompt_text, metadata)
 
                 if outdated_in_question:
-                    st.info(f"⚠️ Обнаружены устаревшие документы в вопросе: {len(outdated_in_question)}")
+                    show_debug_info(f"⚠️ Обнаружены устаревшие документы в вопросе: {len(outdated_in_question)}")
                     outdated_context_parts = []
 
                     for doc_id in outdated_in_question:
                         doc_context = get_outdated_doc_context(doc_id, metadata, outdated_data)
                         if doc_context:
                             outdated_context_parts.append(doc_context)
-                            st.write(f"📄 **Найден устаревший документ:** {doc_id}")
+                            show_debug_info(f"📄 Найден устаревший документ: {doc_id}")
 
                     if outdated_context_parts:
                         outdated_block = "\n\n".join(outdated_context_parts)
