@@ -1,4 +1,5 @@
 import streamlit as st
+import html
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 import json
@@ -74,8 +75,10 @@ st.markdown("""
 .filter-tag.active {
     background-color: #1e40af;
 }
+/* Цвет заголовков не задаём: при тёмной теме он должен быть светлым,
+   иначе текст сливается с фоном. */
 h1, h2, h3, h4, h5, h6 {
-    color: #f9fafb !important;
+    color: inherit;
 }
 .streamlit-expanderHeader {
     color: #e5e7eb !important;
@@ -93,6 +96,15 @@ ISSUER_COLORS = {
     'fsb': {'bg': '#1e3a5f', 'text': 'white', 'icon': '🔐', 'name': 'ФСБ России'},
     'regulator': {'bg': '#0ea5e9', 'text': 'white', 'icon': '🧭', 'name': 'Справочник'},
     'internal': {'bg': '#0f766e', 'text': 'white', 'icon': '🏢', 'name': 'Внутренний документ'},
+    'digital': {'bg': '#2563eb', 'text': 'white', 'icon': '📡', 'name': 'Минцифры России'},
+    'rkn': {'bg': '#dc2626', 'text': 'white', 'icon': '👁️', 'name': 'Роскомнадзор'},
+    'cbr': {'bg': '#059669', 'text': 'white', 'icon': '🏦', 'name': 'Банк России'},
+    'minpromtorg': {'bg': '#7c3aed', 'text': 'white', 'icon': '🏭', 'name': 'Минпромторг России'},
+    'mintrans': {'bg': '#0891b2', 'text': 'white', 'icon': '🚚', 'name': 'Минтранс России'},
+    'minenergo': {'bg': '#ca8a04', 'text': 'white', 'icon': '⚡', 'name': 'Минэнерго России'},
+    'sk': {'bg': '#1d4ed8', 'text': 'white', 'icon': '⚔️', 'name': 'Следственный комитет'},
+    'vs': {'bg': '#6d28d9', 'text': 'white', 'icon': '🏛️', 'name': 'Верховный Суд'},
+    'fapsi': {'bg': '#334155', 'text': 'white', 'icon': '🗝️', 'name': 'ФАПСИ'},
     'unknown': {'bg': '#6b7280', 'text': 'white', 'icon': '📄', 'name': 'Неизвестно'}
 }
 
@@ -111,14 +123,14 @@ DOC_TYPE_ICONS = {
 def get_doc_badge(meta):
     """Возвращает HTML-бейдж с иконкой издателя и типа"""
     issuer_code = meta.get('issuer_code', 'unknown')
-    doc_type = meta.get('doc_type', '')
+    doc_type = str(meta.get('doc_type', '') or '')
     is_outdated = meta.get('is_outdated', False)
 
     issuer_info = ISSUER_COLORS.get(issuer_code, ISSUER_COLORS['unknown'])
     doc_icon = DOC_TYPE_ICONS.get(doc_type, '📄')
 
     badge_html = f'<span style="background-color: {issuer_info["bg"]}; color: {issuer_info["text"]}; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{issuer_info["icon"]} {issuer_info["name"]}</span>'
-    badge_html += f'<span style="background-color: #e5e7eb; color: #374151; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{doc_icon} {doc_type}</span>'
+    badge_html += f'<span style="background-color: #e5e7eb; color: #374151; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{doc_icon} {html.escape(doc_type)}</span>'
     if is_outdated:
         badge_html += '<span style="background-color: #fca5a5; color: #991b1b; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem;">⚠️ УСТАРЕЛ</span>'
     return badge_html
@@ -260,7 +272,7 @@ elif sort_order == "По имени (Я-А)":
 if len(filtered_sources) < st.session_state.display_limit and st.session_state.display_limit > 20:
     st.session_state.display_limit = 20
 
-# === ПАГИНАЦИЯ: Берём только часть документов для отображения ===
+# Пагинация: показываем только часть документов
 display_sources = filtered_sources[:st.session_state.display_limit]
 
 # Список документов
@@ -282,7 +294,7 @@ else:
         is_outdated = meta.get('is_outdated', False)
         outdated_marker = " ⚠️" if is_outdated else ""
 
-        st.markdown(f"{badges} **{short_name}**{outdated_marker} ({len(chunks)} чанков)", unsafe_allow_html=True)
+        st.markdown(f"{badges} **{html.escape(str(short_name))}**{outdated_marker} ({len(chunks)} чанков)", unsafe_allow_html=True)
 
         with st.expander("📄 Показать содержимое", expanded=False):
             # Полная информация
@@ -304,7 +316,7 @@ else:
 
             # Предупреждение об устаревании
             if is_outdated:
-                st.markdown(f'<div class="outdated-warning">⚠️ Документ утратил силу. {meta.get("outdated_reason", "")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="outdated-warning">⚠️ Документ утратил силу. {html.escape(str(meta.get("outdated_reason", "")))}</div>', unsafe_allow_html=True)
                 if meta.get('superseded_by'):
                     st.markdown(f"**Заменён на:** {meta.get('superseded_by')}")
 
@@ -322,7 +334,7 @@ else:
                 # Показ чанков
                 for j, chunk in enumerate(chunks, 1):
                     st.markdown(f'<div class="chunk-header">Фрагмент {j}</div>', unsafe_allow_html=True)
-                    st.markdown(f'<div class="chunk-content">{chunk["content"]}</div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="chunk-content">{html.escape(str(chunk["content"]))}</div>', unsafe_allow_html=True)
 
             else:
                 # Показ PDF
@@ -342,7 +354,7 @@ else:
 
     st.markdown("---")
 
-    # === УПРАВЛЕНИЕ ПАГИНАЦИЕЙ ===
+    # Управление пагинацией
     cols = st.columns([1, 2, 1])
     with cols[1]:
         if st.session_state.display_limit < len(filtered_sources):

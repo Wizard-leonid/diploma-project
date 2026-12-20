@@ -1,0 +1,53 @@
+# Развёртывание консультанта в сети предприятия одной командой:
+#   cp .env.example .env   (задать адрес сервера модели)
+#   docker compose -f docker/docker-compose.yml up -d --build
+#
+# Файл лежит в docker/, контекст сборки и данные - в корне репозитория.
+# Модель в образ не входит и запускается отдельно. Индексация выполняется
+# на хосте или на другой машине (см. README): в контейнере она идёт на
+# процессоре, если GPU не проброшен через docker/docker-compose.gpu.yml.
+
+name: ib-project
+
+services:
+  consultant:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ib-consultant:1.0
+    container_name: ib-consultant
+    restart: unless-stopped
+    # Все переменные из .env, включая HF_TOKEN, передаются контейнеру
+    # во время запуска. В образ .env не попадает.
+    env_file:
+      - ../.env
+    environment:
+      # Хост и порт сервера модели. Значение по умолчанию рассчитано
+      # на модель на этой же машине. Для отдельной машины задайте
+      # LLM_HOST и LLM_PORT в .env, например LLM_HOST=10.10.10.20
+      LLM_BASE_URL: http://${LLM_HOST:-127.0.0.1}:${LLM_PORT:-8080}/v1
+      # Переранжировщик на процессоре: видеопамять нужна модели
+      RERANKER_DEVICE: ${RERANKER_DEVICE:-cpu}
+      ANSWER_MAX_TOKENS: ${ANSWER_MAX_TOKENS:-1600}
+      LLM_NO_THINK: ${LLM_NO_THINK:-1}
+    # Сервер модели обычно слушает localhost. Контейнер работает
+    # в сети хоста, поэтому адрес 127.0.0.1 внутри контейнера указывает
+    # на тот же сервер. Если модель стоит на другой машине, LLM_HOST
+    # в .env задаёт её адрес.
+    network_mode: host
+    volumes:
+      # База знаний и документы монтируются, чтобы не пересобирать образ
+      # при обновлении базы.
+      - ../chroma_db_legal_advanced:/app/chroma_db_legal_advanced
+      - ../legal_docs:/app/legal_docs
+      # Реестр документов: без него загруженные через интерфейс документы
+      # теряются при пересоздании контейнера.
+      - ../docs_parser:/app/docs_parser
+      - ../markdown_cache:/app/markdown_cache
+      - ../internal_incoming:/app/internal_incoming
+      - ../logs:/app/logs
+      # Кэш моделей эмбеддингов и переранжировщика: без него первая загрузка
+      # скачивает около 6,5 ГБ из интернета.
+      - hf-cache:/home/appuser/.cache/huggingface
+volumes:
+  hf-cache:

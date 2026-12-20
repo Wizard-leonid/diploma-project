@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 
 .venv/
 venv/
@@ -10,6 +12,22 @@ chroma_db_legal_advanced/
 legal_docs/
 logs/
 markdown_cache/
+markdown_cache_original/
+internal_incoming/
+internal_docs/
+eval/
+chroma_db_legal_advanced.building/
+chroma_db_legal_advanced.old/
+hf-cache/
+
+# Реестр документов генерируется парсерами и переносится вместе с legal_docs.
+docs_parser/metadata.json
+docs_parser/metadata.json.tmp
+docs_parser/.metadata-*.tmp
+
+# Разовые заметки и проверки, не входят в поставку
+TODO-2026-12-11.md
+docs_parser/presentation_check.md
 
 __pycache__/
 *.py[cod]

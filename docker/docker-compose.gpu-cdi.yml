@@ -1,0 +1,27 @@
+# GPU через CDI: Docker 28+/29 с NVIDIA Container Toolkit.
+#
+# На хосте (CachyOS/Arch):
+#   sudo pacman -S nvidia-container-toolkit
+#   sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+# На Debian/Ubuntu пакет nvidia-container-toolkit ставится из репозитория
+# NVIDIA; команда генерации CDI-спеки та же. Если в пакете есть
+# nvidia-cdi-refresh, спеку обновляют после смены драйвера.
+#
+# Запуск индексации:
+#   docker compose -f docker/docker-compose.yml \
+#       -f docker/docker-compose.gpu-cdi.yml run --rm consultant index
+#
+# Проверка CUDA:
+#   docker compose -f docker/docker-compose.yml \
+#       -f docker/docker-compose.gpu-cdi.yml run --rm --no-deps \
+#       --entrypoint python consultant -c \
+#       'import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))'
+#
+# Вариант `gpus: all` без nvidia-runtime на Docker 29 не подходит: движок
+# отвечает «AMD CDI spec not found». Рабочий вариант на тестовой машине -
+# devices с CDI-устройством nvidia.com/gpu=all.
+
+services:
+  consultant:
+    devices:
+      - nvidia.com/gpu=all

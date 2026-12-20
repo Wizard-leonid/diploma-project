@@ -1,0 +1,16 @@
+# Офлайн-запуск: модели эмбеддингов и переранжировщика берутся из ../hf-cache,
+# без обращений к Hugging Face. Подключается вместе с основным compose:
+#   docker compose -f docker/docker-compose.yml \
+#       -f docker/docker-compose.offline.yml up -d --no-build
+#
+# Перед запуском положите кэш в hf-cache в корне и убедитесь, что пользователь
+# контейнера (UID 1000) может его читать.
+
+services:
+  consultant:
+    environment:
+      HF_HOME: /home/appuser/.cache/huggingface
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - ../hf-cache:/home/appuser/.cache/huggingface

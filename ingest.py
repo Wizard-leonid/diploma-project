@@ -15,19 +15,52 @@ import numpy as np
 import cv2
 import easyocr
 import shutil
+import sys
+import subprocess
+import tempfile
 import hashlib
 
-db_path = Path(__file__).resolve().parent / "chroma_db_legal_advanced"
-manifest_path = db_path / "indexed_manifest.json"
-
-if db_path.exists():
-    shutil.rmtree(db_path)
-
-print("Удаление текущей базы...")
+# Сборка идёт во временный каталог, а старая база заменяется только после
+# успешного завершения. Если индексация упала, прежняя база остаётся.
+# Переменная INGEST_YES=1 снимает запрос подтверждения (используется
+# контейнерной командой index, где подтверждение ввести нельзя).
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+db_path = ROOT / "chroma_db_legal_advanced"
+build_path = ROOT / "chroma_db_legal_advanced.building"
+manifest_path = build_path / "indexed_manifest.json"
 
 load_dotenv()
 os.environ["HF_TOKEN"] = os.getenv("HF_TOKEN", "")
-RE_APPLY_OUTDATED = False
+RE_APPLY_OUTDATED = True
+
+# Проверяем входные данные до сборки: без реестра или документов
+# пересобирать нечего.
+docs_dir = ROOT / "legal_docs"
+metadata_file = ROOT / "docs_parser" / "metadata.json"
+if not metadata_file.is_file():
+    print(f"Не найден реестр документов: {metadata_file}")
+    print("Реестр создают парсеры или его переносят вместе с legal_docs.")
+    raise SystemExit(1)
+if not docs_dir.is_dir() or not any(path.is_file() for path in docs_dir.iterdir()):
+    print(f"Папка {docs_dir} пуста. Положите туда документы или перенесите архив.")
+    raise SystemExit(1)
+
+if db_path.exists():
+    answer = "y"
+    if os.getenv("INGEST_YES") != "1" and sys.stdin.isatty():
+        answer = input(f"Пересобрать базу {db_path.name}? Текущая останется до успеха [y/N]: ")
+    elif os.getenv("INGEST_YES") != "1" and not sys.stdin.isatty():
+        print("Запуск без подтверждения: индексация отменена.")
+        print("Для пересборки задайте INGEST_YES=1 или запустите из терминала.")
+        raise SystemExit(0)
+    if answer.strip().lower() != "y":
+        print("Индексация отменена.")
+        raise SystemExit(0)
+
+if build_path.exists():
+    shutil.rmtree(build_path)
+print("Сборка новой базы во временный каталог...")
 
 # Папка для кэша markdown
 CACHE_DIR = Path("./markdown_cache")
@@ -164,18 +197,10 @@ def get_source_id_from_filename(filename):
 
 print("Загрузка метаданных документов...")
 docs_metadata = load_document_metadata()
-
-# ОТЛАДКА: проверяем, загрузились ли метаданные
-print(f"\n[ОТЛАДКА] Загружено {len(docs_metadata)} документов с метаданными")
-if docs_metadata:
-    # Показываем первые 3 примера
-    for i, (sid, meta) in enumerate(list(docs_metadata.items())[:3]):
-        print(f"   Пример {i+1}: {sid}")
-        print(f"      - doc_number: {meta.get('doc_number', 'ПУСТО')}")
-        print(f"      - short_name: {meta.get('short_name', 'ПУСТО')}")
-else:
-    print("   [!] ВНИМАНИЕ: Метаданные НЕ ЗАГРУЖЕНЫ!")
-    print(f"   Проверяем путь: {Path('./docs_parser/metadata.json').absolute()}")
+print(f"Загружено {len(docs_metadata)} документов с метаданными")
+if not docs_metadata:
+    print("ВНИМАНИЕ: метаданные не загружены.")
+    print(f"Проверяем путь: {Path('./docs_parser/metadata.json').absolute()}")
     print(f"   Файл существует: {Path('./docs_parser/metadata.json').exists()}")
 
 print("Запуск гибридной индексации...")
@@ -189,7 +214,15 @@ print("   OCR готов. PyTorch сам выберет GPU или CPU.")
 DOCS_DIR = "./legal_docs"
 os.makedirs(DOCS_DIR, exist_ok=True)
 
-# Только файлы: подкаталог в legal_docs ломал хэширование на open(каталог).
+# Свежая сборка из репозитория не содержит navigator.md в legal_docs:
+# копируем его из docs_parser, если готового файла ещё нет.
+navigator_src = ROOT / "docs_parser" / "navigator.md"
+navigator_dst = Path(DOCS_DIR) / "navigator.md"
+if navigator_src.is_file() and not navigator_dst.exists():
+    shutil.copy2(navigator_src, navigator_dst)
+    print("Скопирован navigator.md в legal_docs")
+
+# Только файлы: подкаталог в legal_docs ломал хэширование.
 files = [path for path in sorted(Path(DOCS_DIR).glob("*")) if path.is_file()]
 if not files:
     print(f"Папка {DOCS_DIR} пуста. Положите туда файлы (.pdf, .doc, .docx, .rtf и т.д.)")
@@ -277,6 +310,76 @@ def legal_recursive_chunker(text: str, max_chars: int = 4000, overlap: int = 200
             final_chunks.extend(sub_chunks)
 
     return final_chunks
+
+OCR_ENGINE = os.getenv("OCR_ENGINE", "tesseract").strip().lower()
+OCR_DPI = int(os.getenv("OCR_DPI", "300"))
+
+
+def ocr_pdf_tesseract(file_path, dpi: int = OCR_DPI) -> str:
+    """Распознаёт скан через Tesseract отрендеренными страницами.
+
+    Tesseract точнее сохраняет числа и регистр, чем EasyOCR: на Требованиях
+    № 117 он вернул «не более 7 календарных дней», тогда как EasyOCR
+    оставил «не более календарных».
+    """
+    pages = []
+    with tempfile.TemporaryDirectory() as tmp:
+        doc = pymupdf.open(str(file_path))
+        total = len(doc)
+        doc.close()
+        for page_num in range(1, total + 1):
+            prefix = os.path.join(tmp, f"p{page_num}")
+            subprocess.run(["pdftoppm", "-f", str(page_num), "-l", str(page_num),
+                            "-r", str(dpi), "-png", str(file_path), prefix],
+                           check=True, capture_output=True, timeout=300)
+            images = sorted(Path(tmp).glob(f"p{page_num}*.png"))
+            if not images:
+                continue
+            result = subprocess.run(["tesseract", str(images[0]), "stdout",
+                                     "-l", "rus", "--psm", "6"],
+                                    capture_output=True, text=True, timeout=300)
+            text = (result.stdout or "").strip()
+            if text:
+                pages.append(f"--- Страница {page_num} ---\n{text}")
+            for image in images:
+                image.unlink(missing_ok=True)
+    return "\n\n".join(pages)
+
+
+def ocr_pdf_easyocr(file_path) -> str:
+    """Резервный способ распознавания, если Tesseract недоступен."""
+    doc = pymupdf.open(str(file_path))
+    full_text = []
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if pix.n == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
+        elif pix.n == 1:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+        result = ocr_reader.readtext(img)
+        if result:
+            page_text = " ".join([res[1] for res in result])
+            full_text.append(f"--- Страница {page_num + 1} ---\n{page_text}")
+    doc.close()
+    return "\n\n".join(full_text)
+
+
+def has_readable_layer(text: str, min_cyrillic_share: float = 0.6) -> bool:
+    """Проверяет, что текстовый слой PDF читаем, а не мусор от кодировки.
+
+    Часть документов содержит слой с перепутанной кодировкой: буквы
+    выглядят как «#\"ȼȿ ɀȾȿɇЫ». Длина у такого текста достаточная, поэтому
+    старая проверка по длине его пропускала, и в базу попадал мусор.
+    Доля кириллицы среди букв у читаемого русского текста близка к единице.
+    """
+    letters = re.findall(r'[A-Za-zА-Яа-яЁё]', text)
+    if len(letters) < 100:
+        return False
+    cyrillic = re.findall(r'[А-Яа-яЁё]', text)
+    return len(cyrillic) / len(letters) >= min_cyrillic_share
+
 
 def is_text_valid(text: str, min_length: int = 200) -> bool:
     """
@@ -390,7 +493,7 @@ for file_path in files:
         # Попытка прямого считывание текстового слоя pdf
         raw_text = extract_text_from_pdf(file_path)
         if raw_text:
-            if len(raw_text) > 100 and is_text_valid(raw_text):
+            if len(raw_text) > 100 and is_text_valid(raw_text) and has_readable_layer(raw_text):
                 # Текст извлечен успешно
                 md_text = raw_text
                 md_text = f"# {file_name}\n\n" + md_text
@@ -415,34 +518,29 @@ for file_path in files:
         else:
             print("️ Пустой или слишком короткий результат")
     except anydoc.NeedsOcrError:
-        print(f"\n   Обнаружены сканы. Запускаю EasyOCR...", end=" ")
-        try:
-            doc = pymupdf.open(str(file_path))
-            full_text = []
-            for page_num in range(len(doc)):
-                page = doc[page_num]
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
-                img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-                if pix.n == 4:
-                    img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
-                elif pix.n == 1:
-                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
-                result = ocr_reader.readtext(img)
-                if result:
-                    page_text = " ".join([res[1] for res in result])
-                    full_text.append(f"--- Страница {page_num + 1} ---\n{page_text}")
-            doc.close()
-            md_text = "\n\n".join(full_text)
-            md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
-            if len(md_text) > 100:
-                print("Успешно (EasyOCR)")
-                all_md_texts.append((file_name, md_text))
-                # Сохраняем в кэш
-                save_to_cache(source_id, md_text, original_hash)
-            else:
-                print("️ Пустой результат")
-        except Exception as local_ocr_err:
-            print(f"Ошибка OCR: {local_ocr_err}")
+        md_text = ""
+        if OCR_ENGINE in ("tesseract", "auto"):
+            print(f"\n   Обнаружены сканы. Запускаю Tesseract ({OCR_DPI} dpi)...", end=" ")
+            try:
+                md_text = ocr_pdf_tesseract(file_path)
+            except Exception as tesseract_err:
+                print(f"\n   Tesseract не справился: {tesseract_err}", end=" ")
+                md_text = ""
+        if not md_text and OCR_ENGINE in ("easyocr", "auto", "tesseract"):
+            print(f"\n   Запускаю EasyOCR...", end=" ")
+            try:
+                md_text = ocr_pdf_easyocr(file_path)
+            except Exception as local_ocr_err:
+                print(f"   Ошибка OCR: {local_ocr_err}")
+                md_text = ""
+
+        md_text = re.sub(r'\n{3,}', '\n\n', md_text).strip()
+        if len(md_text) > 100:
+            print("Успешно")
+            all_md_texts.append((file_name, md_text))
+            save_to_cache(source_id, md_text, original_hash)
+        else:
+            print("️ Пустой результат")
     except anydoc.MalformedError as e:
         if "wrong magic number" in str(e) or "OLE2" in str(e):
             print("\n    Обнаружен HTML в формате .doc, обрабатываю как HTML...", end=" ")
@@ -470,7 +568,7 @@ for file_path in files:
 
 print(f"\n Статистика кэша: {cache_hits} из кэша, {cache_misses} обработано заново")
 
-# 3 Чанкинг подготовленных markdown
+# 2 Чанкинг подготовленных markdown
 print("\nЭтап 2: Гибридный чанкинг...")
 all_documents = []
 
@@ -510,7 +608,10 @@ for file_name, md_text in all_md_texts:
             'outdated_date': doc_meta.get('outdated_date', ''),
             'categories': doc_meta.get('categories', []),
             'url': doc_meta.get('url', ''),
-            'is_internal': doc_meta.get('is_internal', False),
+            # Флаг мог потеряться при перезаписи реестра парсерами:
+            # документы организации определяем ещё и по коду издателя.
+            'is_internal': bool(doc_meta.get('is_internal'))
+                           or doc_meta.get('issuer_code') == 'internal',
             'chunk_type': 'text',
             'chunk_index': i
         }
@@ -521,7 +622,7 @@ for file_name, md_text in all_md_texts:
 
 print(f" Всего создано {len(all_documents)} безопасных чанков.")
 
-# 4 Векторизация и сохранение в БД
+# 3 Векторизация и сохранение в БД
 print("\nЭтап 3: Векторизация (BGE-M3)...")
 
 # Очищаем кэш GPU перед началом
@@ -529,17 +630,55 @@ if torch.cuda.is_available():
     torch.cuda.empty_cache()
     print("    Кэш видеопамяти очищен.")
 
-# Инициализируем эмбеддинги
-embeddings = HuggingFaceEmbeddings(
-    model_name="BAAI/bge-m3",
-    model_kwargs={'device': 'cuda'},
-    encode_kwargs={
-        'normalize_embeddings': True,
-        'batch_size': 16  # Можно уменьшать для экономии VRAM
-    }
-)
+# Инициализируем эмбеддинги. Устройство выбирается явно: если на видеокарте
+# уже стоит сервер языковой модели, индексация падает с нехваткой памяти,
+# поэтому при неудаче переходим на процессор.
+def free_vram_gib():
+    """Сколько видеопамяти свободно, ГБ. Ноль, если видеокарты нет."""
+    if not torch.cuda.is_available():
+        return 0.0
+    try:
+        free, _total = torch.cuda.mem_get_info()
+        return free / 1024 ** 3
+    except Exception:
+        return 0.0
 
-# Обрабатываем батчи партиями, если это необходимо
+
+def build_embeddings():
+    requested = os.getenv("EMBEDDING_DEVICE", "").strip().lower()
+    if not requested:
+        # Индексации нужно около 5 ГБ под батчи: если видеокарта занята
+        # сервером модели, сразу идём на процессор, а не ловим ошибку
+        # на середине работы.
+        needed = float(os.getenv("EMBEDDING_MIN_FREE_GB", "5"))
+        candidates = ["cuda", "cpu"] if free_vram_gib() >= needed else ["cpu"]
+        if candidates == ["cpu"]:
+            print(f"    Свободно видеопамяти: {free_vram_gib():.1f} ГБ - "
+                  f"меньше {needed} ГБ, считаем на процессоре.")
+    else:
+        candidates = [requested]
+    for device in candidates:
+        try:
+            model = HuggingFaceEmbeddings(
+                model_name="BAAI/bge-m3",
+                model_kwargs={'device': device},
+                encode_kwargs={
+                    'normalize_embeddings': True,
+                    'batch_size': 16 if device == "cuda" else 8
+                }
+            )
+            model.embed_query("проверка")
+            if device == "cpu":
+                print("    Эмбеддинги считаются на процессоре: на видеокарте нет места.")
+            return model
+        except Exception as error:
+            print(f"    Устройство {device} не подошло: {str(error)[:80]}")
+    raise RuntimeError("Не удалось инициализировать эмбеддинги")
+
+
+embeddings = build_embeddings()
+
+# Если документов много, обрабатываем их партиями
 BATCH_SIZE = 1000000 # можно уменьшить размер партии, так уменьшится количество необходимой vram, но не сильно
 total_docs = len(all_documents)
 print(f"    Всего батчей: {total_docs}")
@@ -552,7 +691,7 @@ print(f"    Обработка партии 1/{(total_docs + BATCH_SIZE - 1) // 
 db = Chroma.from_documents(
     documents=first_batch,
     embedding=embeddings,
-    persist_directory="./chroma_db_legal_advanced"
+    persist_directory=str(build_path)
 )
 
 # Обрабатываем остальные партии
@@ -578,9 +717,13 @@ indexed_documents = {}
 for file_name, _ in all_md_texts:
     source_id = get_source_id_from_filename(file_name)
     document_meta = docs_metadata.get(source_id, {})
+    doc_file = Path(DOCS_DIR) / file_name
+    # Хеш берём с файла на диске: иначе ручная правка не видна странице
+    # внутренних документов, она сравнивает манифест с реестром.
+    file_hash = get_file_hash(doc_file) if doc_file.is_file() else document_meta.get('hash', '')
     indexed_documents[source_id] = {
-        'hash': document_meta.get('hash', ''),
-        'is_internal': bool(document_meta.get('is_internal'))
+        'hash': file_hash,
+        'is_internal': bool(document_meta.get('is_internal')) or document_meta.get('issuer_code') == 'internal'
     }
 
 with open(manifest_path, "w", encoding="utf-8") as manifest_file:
@@ -595,8 +738,20 @@ with open(manifest_path, "w", encoding="utf-8") as manifest_file:
         indent=2
     )
 
+# Меняем базу только после успешной сборки. Старый каталог храним до конца
+# переименования, чтобы при сбое осталась рабочая версия.
+old_path = db_path.with_name(db_path.name + ".old")
+if old_path.exists():
+    shutil.rmtree(old_path)
+if db_path.exists():
+    db_path.rename(old_path)
+build_path.rename(db_path)
+if old_path.exists():
+    shutil.rmtree(old_path)
+final_manifest = db_path / "indexed_manifest.json"
+
 print(f"\nИНДЕКСАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
 print(f"   Обработано файлов: {len(all_md_texts)}")
 print(f"   Создано чанков: {len(all_documents)}")
-print(f"   База сохранена в: ./chroma_db_legal_advanced")
-print(f"   Манифест индексации: {manifest_path}")
+print(f"   База сохранена в: {db_path}")
+print(f"   Манифест индексации: {final_manifest}")

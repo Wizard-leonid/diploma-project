@@ -1,0 +1,27 @@
+# Зависимости приложения-консультанта.
+# Версии зафиксированы по рабочему окружению, в котором проводились испытания.
+# Системные пакеты (Tesseract, poppler, libgl1) ставятся отдельно, см. README.
+
+streamlit==1.65.0
+langchain-core==1.6.1
+langchain-huggingface==1.2.2
+langchain-chroma==1.1.0
+langchain-openai==1.6.0
+langchain-text-splitters==1.1.2
+chromadb==1.5.9
+sentence-transformers==6.0.1
+transformers==5.16.1
+torch==2.14.1
+torchvision==0.29.1
+# Pillow 13 несовместим со streamlit 1.65.0; нужен также EasyOCR.
+pillow==12.3.0
+easyocr==1.7.2
+rapidfuzz==3.14.6
+PyMuPDF==2.1
+numpy==2.4.6
+opencv-python-headless==4.11.0.86
+python-dotenv==1.2.3
+requests==2.34.2
+firecrawl-anydoc==0.2.4
+scikit-learn==1.9.0
+beautifulsoup4==4.15.0

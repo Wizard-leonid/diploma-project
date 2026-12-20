@@ -19,24 +19,28 @@ import (
 )
 
 type Document struct {
-	SourceID     string    `json:"source_id"`
-	SourceName   string    `json:"source_name"`
-	ShortName    string    `json:"short_name"`
-	Issuer       string    `json:"issuer"`
-	IssuerCode   string    `json:"issuer_code"`
-	DocType      string    `json:"doc_type"`
-	DocNumber    string    `json:"doc_number"`
-	DocDate      string    `json:"doc_date"`
-	IsOutdated   bool      `json:"is_outdated"`
-	SupersededBy *string   `json:"superseded_by"`
-	Status       string    `json:"status"`
-	Categories   []string  `json:"categories"`
-	URL          string    `json:"url,omitempty"`
-	LocalPath    string    `json:"local_path,omitempty"`
-	Hash         string    `json:"hash,omitempty"`
-	Downloaded   bool      `json:"downloaded"`
-	LastChecked  time.Time `json:"last_checked,omitempty"`
-	SiteUpdated  time.Time `json:"site_updated,omitempty"`
+	SourceID     string  `json:"source_id"`
+	SourceName   string  `json:"source_name"`
+	ShortName    string  `json:"short_name"`
+	Issuer       string  `json:"issuer"`
+	IssuerCode   string  `json:"issuer_code"`
+	DocType      string  `json:"doc_type"`
+	DocNumber    string  `json:"doc_number"`
+	DocDate      string  `json:"doc_date"`
+	IsOutdated   bool    `json:"is_outdated"`
+	SupersededBy *string `json:"superseded_by"`
+	Status       string  `json:"status"`
+	// IsInternal помечает документы организации. Поле пишет внутренний
+	// модуль, парсеры его не создают, но обязаны сохранить при перезаписи
+	// реестра, иначе документ теряет признак внутреннего.
+	IsInternal  bool      `json:"is_internal,omitempty"`
+	Categories  []string  `json:"categories"`
+	URL         string    `json:"url,omitempty"`
+	LocalPath   string    `json:"local_path,omitempty"`
+	Hash        string    `json:"hash,omitempty"`
+	Downloaded  bool      `json:"downloaded"`
+	LastChecked time.Time `json:"last_checked,omitempty"`
+	SiteUpdated time.Time `json:"site_updated,omitempty"`
 }
 
 type Metadata struct {
@@ -54,7 +58,7 @@ type Outdated struct {
 	Outdated []OutdatedDoc `json:"outdated"`
 }
 
-type FSBParser struct {
+type ExtraParser struct {
 	BaseURL      string
 	DocsDir      string
 	MetadataFile string
@@ -64,7 +68,7 @@ type FSBParser struct {
 	Client       *http.Client
 }
 
-func NewFSBParser(baseURL, docsDir, metadataFile string) *FSBParser {
+func NewExtraParser(baseURL, docsDir, metadataFile string) *ExtraParser {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
@@ -72,7 +76,7 @@ func NewFSBParser(baseURL, docsDir, metadataFile string) *FSBParser {
 		Transport: tr,
 		Timeout:   60 * time.Second,
 	}
-	return &FSBParser{
+	return &ExtraParser{
 		BaseURL:      baseURL,
 		DocsDir:      docsDir,
 		MetadataFile: metadataFile,
@@ -83,7 +87,7 @@ func NewFSBParser(baseURL, docsDir, metadataFile string) *FSBParser {
 	}
 }
 
-func (p *FSBParser) LoadMetadata() error {
+func (p *ExtraParser) LoadMetadata() error {
 	if _, err := os.Stat(p.MetadataFile); os.IsNotExist(err) {
 		return nil
 	}
@@ -94,15 +98,37 @@ func (p *FSBParser) LoadMetadata() error {
 	return json.Unmarshal(data, p.Metadata)
 }
 
-func (p *FSBParser) SaveMetadata() error {
+func (p *ExtraParser) SaveMetadata() error {
 	data, err := json.MarshalIndent(p.Metadata, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p.MetadataFile, data, 0644)
+	// Пишем во временный файл рядом и переименовываем: при обрыве
+	// metadata.json останется прежним, а не обрезанным.
+	tmp, err := os.CreateTemp(filepath.Dir(p.MetadataFile), ".metadata-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, p.MetadataFile)
 }
 
-func (p *FSBParser) LoadOutdated() error {
+func (p *ExtraParser) LoadOutdated() error {
 	if _, err := os.Stat(p.OutdatedFile); os.IsNotExist(err) {
 		return nil
 	}
@@ -113,7 +139,7 @@ func (p *FSBParser) LoadOutdated() error {
 	return json.Unmarshal(data, p.Outdated)
 }
 
-func (p *FSBParser) doGet(url string) (*http.Response, error) {
+func (p *ExtraParser) doGet(url string) (*http.Response, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, err
@@ -124,7 +150,7 @@ func (p *FSBParser) doGet(url string) (*http.Response, error) {
 	return p.Client.Do(req)
 }
 
-// isJunkText определяет, является ли строка мусорной для файла info
+// isJunkText проверяет, похожа ли строка на мусор со страницы.
 func isJunkText(text string) bool {
 	t := strings.ToLower(text)
 
@@ -176,7 +202,7 @@ func isJunkText(text string) bool {
 	return false
 }
 
-func (p *FSBParser) scrapeFSBInfo() error {
+func (p *ExtraParser) scrapeFSBInfo() error {
 	pages := []string{
 		"common.htm",
 		"license.htm",
@@ -220,18 +246,18 @@ func (p *FSBParser) scrapeFSBInfo() error {
 
 			nodeName := s.Get(0).Data
 			switch nodeName {
-				case "h1":
-					pageText.WriteString("# " + text + "\n\n")
-				case "h2":
-					pageText.WriteString("## " + text + "\n\n")
-				case "h3":
-					pageText.WriteString("### " + text + "\n\n")
-				case "h4":
-					pageText.WriteString("#### " + text + "\n\n")
-				case "li":
-					pageText.WriteString("- " + text + "\n")
-				case "p":
-					pageText.WriteString(text + "\n\n")
+			case "h1":
+				pageText.WriteString("# " + text + "\n\n")
+			case "h2":
+				pageText.WriteString("## " + text + "\n\n")
+			case "h3":
+				pageText.WriteString("### " + text + "\n\n")
+			case "h4":
+				pageText.WriteString("#### " + text + "\n\n")
+			case "li":
+				pageText.WriteString("- " + text + "\n")
+			case "p":
+				pageText.WriteString(text + "\n\n")
 			}
 		})
 
@@ -299,74 +325,73 @@ func (p *FSBParser) scrapeFSBInfo() error {
 	return nil
 }
 
-// Документы с правового сайта, которых нет (или не всегда есть) на сайтах
-// ФСТЭК, ФСБ и Росстандарта. Первые три - лицензионные положения по линии ФСБ,
-// остальные закрывают дырки в базе: персональные данные, подпись, КИИ, тайна.
-// Так как эти документы ни там, ни там не представлены - скачиваем в последнем
-// по очереди парсере. Тем более тут уже есть загрузка со сторонних сайтов
+// Документы с правового сайта, которых нет или не всегда есть на сайтах
+// ФСТЭК, ФСБ и Росстандарта. Часть из них относится к лицензированию,
+// остальные закрывают пробелы в базе: персональные данные, подпись, КИИ,
+// коммерческая тайна.
 var targetDocuments = []struct {
 	url  string
 	name string
 }{
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-16042012-n-313/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-16042012-n-313/",
 		name: `Постановление Правительства РФ от 16.04.2012 N 313 (ред. от 28.08.2026) "Об утверждении Положения о лицензировании деятельности по разработке, производству, распространению шифровальных (криптографических) средств, информационных систем и телекоммуникационных систем, защищенных с использованием шифровальных (криптографических) средств, выполнению работ, оказанию услуг в области шифрования информации, техническому обслуживанию шифровальных (криптографических) средств, информационных систем и телекоммуникационных систем, защищенных с использованием шифровальных (криптографических) средств (за исключением случая, если техническое обслуживание шифровальных (криптографических) средств, информационных систем и телекоммуникационных систем, защищенных с использованием шифровальных (криптографических) средств, осуществляется для обеспечения собственных нужд юридического лица или индивидуального предпринимателя)"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-12042012-n-287/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-12042012-n-287/",
 		name: `Постановление Правительства РФ от 12.04.2012 N 287 (ред. от 03.02.2023) "Об утверждении Положения о лицензировании деятельности по разработке, производству, реализации и приобретению в целях продажи специальных технических средств, предназначенных для негласного получения информации"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-16042012-n-314/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-16042012-n-314/",
 		name: `Постановление Правительства РФ от 16.04.2012 N 314 (ред. от 03.02.2023) "Об утверждении Положения о лицензировании деятельности по выявлению электронных устройств, предназначенных для негласного получения информации (за исключением случая, если указанная деятельность осуществляется для обеспечения собственных нужд юридического лица или индивидуального предпринимателя)"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-01112012-n-1119/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-01112012-n-1119/",
 		name: `Постановление Правительства РФ от 01.11.2012 N 1119 "Об утверждении требований к защите персональных данных при их обработке в информационных системах персональных данных"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-21032012-n-211/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-21032012-n-211/",
 		name: `Постановление Правительства РФ от 21.03.2012 N 211 (ред. от 15.04.2019) "Об утверждении перечня мер, направленных на обеспечение выполнения обязанностей, предусмотренных Федеральным законом "О персональных данных" и принятыми в соответствии с ним нормативными правовыми актами, операторами, являющимися государственными или муниципальными органами"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-15092008-n-687/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-15092008-n-687/",
 		name: `Постановление Правительства РФ от 15.09.2008 N 687 (ред. от 18.01.2025) "Об утверждении Положения об особенностях обработки персональных данных, осуществляемой без использования средств автоматизации"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-08062019-n-743-ob-utverzhdenii/",
+		url:  "https://legalacts.ru/doc/postanovlenie-pravitelstva-rf-ot-08062019-n-743-ob-utverzhdenii/",
 		name: `Постановление Правительства РФ от 08.06.2019 N 743 "Об утверждении Правил подготовки и использования ресурсов единой сети электросвязи Российской Федерации для обеспечения функционирования значимых объектов критической информационной инфраструктуры"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/FZ-ob-jelektronnoj-podpisi/",
+		url:  "https://legalacts.ru/doc/FZ-ob-jelektronnoj-podpisi/",
 		name: `Федеральный закон от 06.04.2011 N 63-ФЗ (ред. от 31.07.2025) "Об электронной подписи"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/federalnyi-zakon-ot-29072004-n-98-fz-o/",
+		url:  "https://legalacts.ru/doc/federalnyi-zakon-ot-29072004-n-98-fz-o/",
 		name: `Федеральный закон от 29.07.2004 N 98-ФЗ (ред. от 08.08.2024) "О коммерческой тайне"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/ukaz-prezidenta-rf-ot-01052022-n-250-o-dopolnitelnykh/",
+		url:  "https://legalacts.ru/doc/ukaz-prezidenta-rf-ot-01052022-n-250-o-dopolnitelnykh/",
 		name: `Указ Президента РФ от 01.05.2022 N 250 (ред. от 13.06.2024) "О дополнительных мерах по обеспечению информационной безопасности Российской Федерации"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/ukaz-prezidenta-rf-ot-30032022-n-166-o-merakh/",
+		url:  "https://legalacts.ru/doc/ukaz-prezidenta-rf-ot-30032022-n-166-o-merakh/",
 		name: `Указ Президента РФ от 30.03.2022 N 166 (ред. от 07.04.2025) "О мерах по обеспечению технологической независимости и безопасности критической информационной инфраструктуры Российской Федерации"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/prikaz-fsb-rf-ot-09022005-n-66/",
+		url:  "https://legalacts.ru/doc/prikaz-fsb-rf-ot-09022005-n-66/",
 		name: `Приказ ФСБ России от 09.02.2005 N 66 (ред. от 12.04.2010) "Об утверждении Положения о разработке, производстве, реализации и эксплуатации шифровальных (криптографических) средств защиты информации (Положение ПКЗ-2005)"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/prikaz-fsb-rossii-ot-19062019-n-282-ob-utverzhdenii/",
+		url:  "https://legalacts.ru/doc/prikaz-fsb-rossii-ot-19062019-n-282-ob-utverzhdenii/",
 		name: `Приказ ФСБ России от 19.06.2019 N 282 (ред. от 07.07.2022) "Об утверждении Порядка информирования ФСБ России о компьютерных инцидентах, реагирования на них, принятия мер по ликвидации последствий компьютерных атак, проведенных в отношении значимых объектов критической информационной инфраструктуры Российской Федерации"`,
 	},
 	{
-		url: "https://legalacts.ru/doc/prikaz-fsb-rossii-ot-24102022-n-524-ob-utverzhdenii/",
+		url:  "https://legalacts.ru/doc/prikaz-fsb-rossii-ot-24102022-n-524-ob-utverzhdenii/",
 		name: `Приказ ФСБ России от 24.10.2022 N 524 "Об утверждении Требований о защите информации, содержащейся в государственных информационных системах, с использованием шифровальных (криптографических) средств"`,
 	},
 }
 
-func (p *FSBParser) processTargetDocuments() error {
+func (p *ExtraParser) processTargetDocuments(extraSources []extraSource) error {
 	savedCount, skippedCount := 0, 0
 
 	for _, target := range targetDocuments {
@@ -396,7 +421,7 @@ func (p *FSBParser) processTargetDocuments() error {
 		}
 
 		if fileExists && !inMetadata {
-			log.Printf("→ Файл существует на диске, но нет в метаданных. Добавляем запись: %s", sourceID)
+			log.Printf(" Файл существует на диске, но нет в метаданных. Добавляем запись: %s", sourceID)
 			hash, _ := hashFile(localPath)
 			p.addDocumentToMetadata(target, fullName, docDateStr, sourceID, localPath, hash)
 			savedCount++
@@ -404,7 +429,7 @@ func (p *FSBParser) processTargetDocuments() error {
 		}
 
 		if !fileExists {
-			log.Printf("→ Загрузка нового документа: %s", sourceID)
+			log.Printf(" Загрузка нового документа: %s", sourceID)
 			mdContent, err := p.extractDocumentMarkdown(target.url)
 			if err != nil {
 				log.Printf("  ✗ Ошибка извлечения текста: %v", err)
@@ -428,10 +453,68 @@ func (p *FSBParser) processTargetDocuments() error {
 	}
 
 	log.Printf("\nИтого по целевым документам: добавлено/обновлено %d, пропущено %d", savedCount, skippedCount)
+
+	// Внешний список: то, чего нет в базе, но что требуется по перечню.
+	pendingCount := 0
+	for _, source := range extraSources {
+		fullName := cleanText(source.Name)
+		if strings.TrimSpace(source.URL) == "" {
+			pendingCount++
+			log.Printf("· Нет ссылки, документ ждёт источника: %s", fullName)
+			continue
+		}
+
+		docDateStr := ExtractDocDate(fullName)
+		sourceID := GenerateSourceID(fullName, docDateStr)
+
+		inMetadata := false
+		for _, existing := range p.Metadata.Documents {
+			if existing.SourceID == sourceID {
+				inMetadata = true
+				break
+			}
+		}
+		if inMetadata {
+			log.Printf("○ Уже в базе: %s", sourceID)
+			skippedCount++
+			continue
+		}
+
+		localPath := filepath.Join(p.DocsDir, sourceID+".md")
+		if _, err := os.Stat(localPath); err == nil {
+			hash, _ := hashFile(localPath)
+			p.addDocumentToMetadata(struct{ url, name string }{source.URL, source.Name}, fullName, docDateStr, sourceID, localPath, hash)
+			savedCount++
+			continue
+		}
+
+		log.Printf(" Загрузка: %s", sourceID)
+		mdContent, err := p.extractDocumentMarkdown(source.URL)
+		if err != nil {
+			log.Printf("  ✗ Ошибка извлечения текста: %v", err)
+			pendingCount++
+			continue
+		}
+		if strings.TrimSpace(mdContent) == "" {
+			log.Printf("  ⚠ Текст не извлечён, документ ждёт источника")
+			pendingCount++
+			continue
+		}
+		if err := os.WriteFile(localPath, []byte(mdContent), 0644); err != nil {
+			log.Printf("  ✗ Ошибка сохранения: %v", err)
+			continue
+		}
+		hash, _ := hashFile(localPath)
+		p.addDocumentToMetadata(struct{ url, name string }{source.URL, source.Name}, fullName, docDateStr, sourceID, localPath, hash)
+		savedCount++
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	log.Printf("Итого по внешнему списку: добавлено %d, ждут источника %d", savedCount, pendingCount)
 	return nil
 }
 
-func (p *FSBParser) addDocumentToMetadata(target struct{ url, name string }, fullName, docDateStr, sourceID, localPath, hash string) {
+func (p *ExtraParser) addDocumentToMetadata(target struct{ url, name string }, fullName, docDateStr, sourceID, localPath, hash string) {
 	// Проверяем, нет ли уже такого SourceID
 	for _, existing := range p.Metadata.Documents {
 		if existing.SourceID == sourceID {
@@ -477,7 +560,7 @@ func (p *FSBParser) addDocumentToMetadata(target struct{ url, name string }, ful
 	}
 }
 
-func (p *FSBParser) extractDocumentMarkdown(url string) (string, error) {
+func (p *ExtraParser) extractDocumentMarkdown(url string) (string, error) {
 	resp, err := p.doGet(url)
 	if err != nil {
 		return "", err
@@ -495,8 +578,54 @@ func (p *FSBParser) extractDocumentMarkdown(url string) (string, error) {
 		md.WriteString("# " + title + "\n\n")
 	}
 
-	content := doc.Find(".document-content, .doc-body, body").First()
-	content.Find("script, style, nav, footer, header, .sidebar, .menu, .copyright").Remove()
+	// У Контур.Экстерн текст документа лежит в #js-doc-frame, у legalacts
+	// в .document-content. Остальные сайты разбираем как есть.
+	content := doc.Find("#js-doc-frame").First()
+	if content.Length() == 0 {
+		// Викитека отдаёт текст в #mw-content-text, без этого в индекс
+		// попадут боковое меню и навигация.
+		content = doc.Find("#mw-content-text, .mw-parser-output").First()
+	}
+	if content.Length() == 0 {
+		// Страницы отдельных статей кодексов на legalacts: текст лежит
+		// в .main-center-block-article-text, без этого селектора в индекс
+		// попадут меню и списки соседних статей.
+		content = doc.Find(".main-center-block-article-text").First()
+	}
+	if content.Length() == 0 {
+		content = doc.Find(".document-content, .doc-body, body").First()
+	}
+	content.Find("script, style, nav, footer, header, .sidebar, .menu, .copyright, .doc_header, .doc_header-wrapper").Remove()
+	// Служебные блоки Викитеки: ссылки на сестринские проекты, оглавление,
+	// правки разделов и категории. Без этого они попадают в текст документа.
+	content.Find(".sistersitebox, .navbox, .mw-editsection, #toc, .printfooter, .catlinks, .mw-jump-link, #extra_nav, .searchaux, .ws-noexport").Remove()
+
+	// Таблицы разбираем отдельно: в нормативных документах они несут основную
+	// нагрузку, а обычный обход p/li их пропускает.
+	content.Find("table").Each(func(_ int, table *goquery.Selection) {
+		table.Find("tr").Each(func(_ int, row *goquery.Selection) {
+			var cells []string
+			row.Find("td, th").Each(func(_ int, cell *goquery.Selection) {
+				text := strings.Join(strings.Fields(cell.Text()), " ")
+				cells = append(cells, text)
+			})
+			// В вёрстке Контура встречаются служебные таблицы из стрелок
+			// и пустых ячеек: они не несут текста и только засоряют индекс.
+			filled := 0
+			clean := make([]string, 0, len(cells))
+			for _, cell := range cells {
+				if cell == "" || cell == "<" || cell == ">" || cell == "&lt;" || cell == "&gt;" {
+					continue
+				}
+				clean = append(clean, cell)
+				filled++
+			}
+			if filled >= 2 && len(strings.Join(clean, "")) >= 12 {
+				md.WriteString("| " + strings.Join(clean, " | ") + " |\n")
+			}
+		})
+		md.WriteString("\n")
+	})
 
 	content.Find("h1, h2, h3, h4, h5, h6, p, li").Each(func(i int, s *goquery.Selection) {
 		if s.Parent().Is("p, li, h1, h2, h3, h4, h5, h6") {
@@ -508,21 +637,21 @@ func (p *FSBParser) extractDocumentMarkdown(url string) (string, error) {
 		}
 		nodeName := s.Get(0).Data
 		switch nodeName {
-			case "h1":
-				if i == 0 {
-					return
-				}
-				md.WriteString("# " + text + "\n\n")
-			case "h2":
-				md.WriteString("## " + text + "\n\n")
-			case "h3":
-				md.WriteString("### " + text + "\n\n")
-			case "h4":
-				md.WriteString("#### " + text + "\n\n")
-			case "li":
-				md.WriteString("- " + text + "\n")
-			case "p":
-				md.WriteString(text + "\n\n")
+		case "h1":
+			if i == 0 {
+				return
+			}
+			md.WriteString("# " + text + "\n\n")
+		case "h2":
+			md.WriteString("## " + text + "\n\n")
+		case "h3":
+			md.WriteString("### " + text + "\n\n")
+		case "h4":
+			md.WriteString("#### " + text + "\n\n")
+		case "li":
+			md.WriteString("- " + text + "\n")
+		case "p":
+			md.WriteString(text + "\n\n")
 		}
 	})
 
@@ -538,19 +667,66 @@ func cleanText(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// issuerRule описывает, как узнать ведомство по названию документа.
+type issuerRule struct {
+	needles []string
+	name    string
+	code    string
+}
+
+// Порядок в списке не важен: выбирается правило, чей маркер встретился
+// в названии раньше остальных. Это важно для названий вида
+// "Приказ ФСБ России ... о внесении изменений в приказ ФСТЭК России":
+// издатель - тот, кто указан первым.
+var issuerRules = []issuerRule{
+	{[]string{"федеральный закон", "закон российской федерации", "кодекс российской федерации", "кодекс российской"}, "Российская Федерация", "rf"},
+	{[]string{"указ президента"}, "Президент РФ", "president"},
+	{[]string{"постановление правительства"}, "Правительство РФ", "government"},
+	{[]string{"фстэк"}, "ФСТЭК России", "fstek"},
+	{[]string{"фсб"}, "ФСБ России", "fsb"},
+	{[]string{"минцифры", "минкомсвязи", "министерства цифрового развития"}, "Минцифры России", "digital"},
+	{[]string{"роскомнадзор"}, "Роскомнадзор", "rkn"},
+	{[]string{"минтранс"}, "Минтранс России", "mintrans"},
+	{[]string{"минпромторг"}, "Минпромторг России", "minpromtorg"},
+	{[]string{"минобрнауки", "министерства науки и высшего"}, "Минобрнауки России", "minobrnauki"},
+	{[]string{"минобороны", "министра обороны"}, "Минобороны России", "mil"},
+	{[]string{"фадн", "по делам национальностей"}, "ФАДН России", "fadn"},
+	{[]string{"гусп", "специальных программ президента"}, "ГУСП", "gusp"},
+	{[]string{"управления делами президента"}, "Управление делами Президента РФ", "udp"},
+	{[]string{"следственного комитета"}, "СК России", "sk"},
+	{[]string{"фнс", "налоговой службы"}, "ФНС России", "fns"},
+	{[]string{"банк россии", "банком россии", "банка россии"}, "Банк России", "cbr"},
+	{[]string{"росфинмониторинг"}, "Росфинмониторинг", "rosfinmonitoring"},
+	{[]string{"фапси"}, "ФАПСИ", "fapsi"},
+	{[]string{"верховного суда"}, "Верховный Суд РФ", "vs"},
+	{[]string{"минэнерго"}, "Минэнерго России", "minenergo"},
+	{[]string{"минтруд"}, "Минтруд России", "mintrud"},
+	{[]string{"минздрав"}, "Минздрав России", "minzdrav"},
+}
+
+// detectIssuer возвращает название ведомства и его код для source_id.
+func detectIssuer(title string) (string, string) {
+	s := strings.ToLower(cleanText(title))
+	bestPos := -1
+	bestName, bestCode := "", ""
+	for _, rule := range issuerRules {
+		for _, needle := range rule.needles {
+			pos := strings.Index(s, needle)
+			if pos >= 0 && (bestPos == -1 || pos < bestPos) {
+				bestPos, bestName, bestCode = pos, rule.name, rule.code
+			}
+		}
+	}
+	if bestCode == "" {
+		return "Иной орган власти", "regulator"
+	}
+	return bestName, bestCode
+}
+
 func GenerateSourceID(title string, docDate string) string {
 	s := cleanText(title)
 	s = strings.ToLower(s)
-	issuer := "fsb"
-	if strings.Contains(s, "закон российской федерации") || strings.Contains(s, "закон рф") || strings.Contains(s, "кодекс российской федерации") {
-		issuer = "rf"
-	} else if strings.Contains(s, "федеральный закон") {
-		issuer = "rf"
-	} else if strings.Contains(s, "указ президента") {
-		issuer = "president"
-	} else if strings.Contains(s, "постановление правительства") {
-		issuer = "government"
-	}
+	_, issuer := detectIssuer(title)
 
 	docType := "doc"
 	if strings.Contains(s, "федеральный закон") {
@@ -561,11 +737,21 @@ func GenerateSourceID(title string, docDate string) string {
 		docType = "ukaz"
 	} else if strings.Contains(s, "постановление правительства") {
 		docType = "decree"
+	} else if strings.Contains(s, "методические рекомендации") || strings.Contains(s, "методические указания") {
+		// Проверяем раньше приказа: в названии рекомендаций часто стоит
+		// «по применению приказа N 996», и документ иначе получает чужой номер.
+		docType = "method"
 	} else if strings.Contains(s, "приказ") {
 		docType = "order"
 	}
 
 	docNumber := ""
+	// Отдельные статьи кодексов: «Статья 272», «Статья 13.11». Без этого
+	// номер не извлекается и документ получает идентификатор из хеша названия.
+	if m := regexp.MustCompile(`(?i)статья\s+([\d.]+)`).FindStringSubmatch(title); len(m) > 1 {
+		docType = "article"
+		docNumber = "st-" + strings.ReplaceAll(m[1], ".", "-")
+	}
 	patterns := []string{
 		`(?i)N\s+([\d\-A-Za-z/]+)`,
 		`(?i)№\s*([\d\-A-Za-z/]+)`,
@@ -578,6 +764,12 @@ func GenerateSourceID(title string, docDate string) string {
 			docNumber = strings.ReplaceAll(matches[1], "/", "-")
 			break
 		}
+	}
+
+	// Рекомендации по применению чужого приказа нумеруются датой утверждения,
+	// иначе их идентификатор совпадёт с идентификатором самого приказа.
+	if docType == "method" && strings.Contains(s, "по применению") {
+		docNumber = ""
 	}
 
 	if docNumber != "" {
@@ -598,20 +790,7 @@ func GenerateSourceID(title string, docDate string) string {
 }
 
 func ExtractIssuer(title string) (string, string) {
-	s := strings.ToLower(title)
-	if strings.Contains(s, "закон российской федерации") || strings.Contains(s, "закон рф") || strings.Contains(s, "кодекс российской федерации") {
-		return "Российская Федерация", "rf"
-	}
-	if strings.Contains(s, "федеральный закон") {
-		return "Российская Федерация", "rf"
-	}
-	if strings.Contains(s, "указ президента") {
-		return "Президент РФ", "president"
-	}
-	if strings.Contains(s, "постановление правительства") {
-		return "Правительство РФ", "government"
-	}
-	return "ФСБ России", "fsb"
+	return detectIssuer(title)
 }
 
 func ExtractDocType(title string) string {
@@ -627,6 +806,9 @@ func ExtractDocType(title string) string {
 	}
 	if strings.Contains(s, "постановление правительства") {
 		return "Постановление"
+	}
+	if strings.Contains(s, "методические рекомендации") || strings.Contains(s, "методические указания") {
+		return "Методические рекомендации"
 	}
 	if strings.Contains(s, "приказ") {
 		return "Приказ"
@@ -661,6 +843,24 @@ func ExtractDocDate(title string) string {
 		return fmt.Sprintf("%s-%02s-%02s", m[3], m[2], m[1])
 	}
 
+	// Документы, утверждённые ведомством, датируются иначе: «(утв. 15.02.2008
+	// ФСТЭК РФ)» или «утв. 15 февраля 2008 г.».
+	reUty := regexp.MustCompile(`утв\.?[^0-9]{0,40}(\d{1,2})\.(\d{1,2})\.(\d{4})`)
+	if m := reUty.FindStringSubmatch(title); len(m) == 4 {
+		return fmt.Sprintf("%s-%02s-%02s", m[3], m[2], m[1])
+	}
+	reUtyWords := regexp.MustCompile(`утв\.?[^0-9]{0,40}(\d{1,2})\s+(\w+)\s+(\d{4})`)
+	if m := reUtyWords.FindStringSubmatch(title); len(m) == 4 {
+		months := map[string]string{
+			"января": "01", "февраля": "02", "марта": "03", "апреля": "04",
+			"мая": "05", "июня": "06", "июля": "07", "августа": "08",
+			"сентября": "09", "октября": "10", "ноября": "11", "декабря": "12",
+		}
+		if month, ok := months[strings.ToLower(m[2])]; ok {
+			return fmt.Sprintf("%s-%s-%02s", m[3], month, m[1])
+		}
+	}
+
 	re := regexp.MustCompile(`от\s+(\d{1,2})\s+(\w+)\s+(\d{4})`)
 	matches := re.FindStringSubmatch(title)
 	if len(matches) == 4 {
@@ -679,7 +879,10 @@ func ExtractDocDate(title string) string {
 func ExtractCategories(title string) []string {
 	s := strings.ToLower(title)
 	categories := []string{}
-	categoryMap := []struct{ keywords []string; category string }{
+	categoryMap := []struct {
+		keywords []string
+		category string
+	}{
 		{[]string{"персональных данных", "персональные данные", "персональными данными"}, "персональные данные"},
 		{[]string{"критической информационной инфраструктуры"}, "КИИ"},
 		{[]string{"компьютерных инцидентах", "компьютерных атак", "госсопка"}, "инциденты"},
@@ -713,7 +916,7 @@ func ExtractCategories(title string) []string {
 	return categories
 }
 
-func (p *FSBParser) checkSuperseded(sourceID string) *string {
+func (p *ExtraParser) checkSuperseded(sourceID string) *string {
 	for _, od := range p.Outdated.Outdated {
 		if od.SourceID == sourceID && od.SupersededBy != "" {
 			return &od.SupersededBy
@@ -735,6 +938,37 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+// extraSource - документ, который нужно догрузить в базу.
+// Список ведётся в extra_sources.json рядом с парсером.
+type extraSource struct {
+	// URL страницы с полным текстом. Пусто - ссылку ещё нужно найти,
+	// такой документ пропускается и попадает в отчёт.
+	URL string `json:"url"`
+	// Название документа в том виде, как оно должно попасть в реестр.
+	Name string `json:"name"`
+	// Ссылка из презентации научного руководителя: не источник текста,
+	// а справка, откуда документ взялся.
+	PresentationURL string `json:"presentation_url,omitempty"`
+}
+
+// loadExtraSources читает список недостающих документов.
+// Если файла нет, возвращает пустой список: парсер работает только
+// с встроенным набором.
+func loadExtraSources(path string) ([]extraSource, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var sources []extraSource
+	if err := json.Unmarshal(data, &sources); err != nil {
+		return nil, fmt.Errorf("разбор %s: %w", filepath.Base(path), err)
+	}
+	return sources, nil
+}
+
 func main() {
 	currentDir, err := os.Getwd()
 	if err != nil {
@@ -749,7 +983,15 @@ func main() {
 		log.Fatalf("Ошибка создания директории: %v", err)
 	}
 
-	parser := NewFSBParser("http://clsz.fsb.ru/clsz/", docsDir, metadataFile)
+	parser := NewExtraParser("https://legalacts.ru/", docsDir, metadataFile)
+
+	extraSources, err := loadExtraSources(filepath.Join(currentDir, "extra_sources.json"))
+	if err != nil {
+		log.Printf("Не удалось загрузить extra_sources.json: %v", err)
+	}
+	if len(extraSources) > 0 {
+		log.Printf("Во внешнем списке документов: %d", len(extraSources))
+	}
 
 	// Загружаем существующие метаданные
 	if err := parser.LoadMetadata(); err != nil {
@@ -759,18 +1001,17 @@ func main() {
 		log.Printf("Не удалось загрузить outdated.json: %v", err)
 	}
 
-	log.Println("=== Начало обработки данных ФСБ ===")
+	log.Println("=== Догрузка недостающих документов ===")
 
-	// Сводку страниц сайта ФСБ (scrapeFSBInfo) не собираем.
-	// По сути это не нормативный документ, однако как подсказка
-	// будет другой документ с сведениями обо всех нормативных документах,
-	// а не только тех, что указаны в ФСБ
+	// Сводку страниц сайта ФСБ (scrapeFSBInfo) не собираем: это перечень
+	// ссылок, не нормативный документ. Его роль теперь выполняет navigator.md,
+	// где собраны сведения обо всех документах базы.
 	//
 	// if err := parser.scrapeFSBInfo(); err != nil {
 	// 	log.Printf("Предупреждение при сборе информации ФСБ: %v", err)
 	// }
 
-	if err := parser.processTargetDocuments(); err != nil {
+	if err := parser.processTargetDocuments(extraSources); err != nil {
 		log.Fatalf("Ошибка обработки целевых документов: %v", err)
 	}
 

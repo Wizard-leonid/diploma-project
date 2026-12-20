@@ -21,24 +21,28 @@ import (
 )
 
 type Document struct {
-	SourceID     string    `json:"source_id"`
-	SourceName   string    `json:"source_name"`
-	ShortName    string    `json:"short_name"`
-	Issuer       string    `json:"issuer"`
-	IssuerCode   string    `json:"issuer_code"`
-	DocType      string    `json:"doc_type"`
-	DocNumber    string    `json:"doc_number"`
-	DocDate      string    `json:"doc_date"`
-	IsOutdated   bool      `json:"is_outdated"`
-	SupersededBy *string   `json:"superseded_by"`
-	Status       string    `json:"status"`
-	Categories   []string  `json:"categories"`
-	URL          string    `json:"url,omitempty"`
-	LocalPath    string    `json:"local_path,omitempty"`
-	Hash         string    `json:"hash,omitempty"`
-	Downloaded   bool      `json:"downloaded"`
-	LastChecked  time.Time `json:"last_checked,omitempty"`
-	SiteUpdated  time.Time `json:"site_updated,omitempty"`
+	SourceID     string  `json:"source_id"`
+	SourceName   string  `json:"source_name"`
+	ShortName    string  `json:"short_name"`
+	Issuer       string  `json:"issuer"`
+	IssuerCode   string  `json:"issuer_code"`
+	DocType      string  `json:"doc_type"`
+	DocNumber    string  `json:"doc_number"`
+	DocDate      string  `json:"doc_date"`
+	IsOutdated   bool    `json:"is_outdated"`
+	SupersededBy *string `json:"superseded_by"`
+	Status       string  `json:"status"`
+	// IsInternal помечает документы организации. Поле пишет внутренний
+	// модуль, парсеры его не создают, но обязаны сохранить при перезаписи
+	// реестра, иначе документ теряет признак внутреннего.
+	IsInternal  bool      `json:"is_internal,omitempty"`
+	Categories  []string  `json:"categories"`
+	URL         string    `json:"url,omitempty"`
+	LocalPath   string    `json:"local_path,omitempty"`
+	Hash        string    `json:"hash,omitempty"`
+	Downloaded  bool      `json:"downloaded"`
+	LastChecked time.Time `json:"last_checked,omitempty"`
+	SiteUpdated time.Time `json:"site_updated,omitempty"`
 }
 
 type Metadata struct {
@@ -94,8 +98,8 @@ var docTypeRules = []docTypeRule{
 	{[]string{"руководящий документ", "руководящего документа", "рд "}, "rd", "РД"},
 }
 
-// DetermineDocType находит тип документа по позиции ключевого слова
-// Побеждает то слово, которое встречается в строке раньше остальных (имеет наименьший индекс)
+// DetermineDocType определяет тип документа по первому ключевому слову
+// в заголовке. Побеждает слово, которое встречается раньше остальных.
 func DetermineDocType(title string) (string, string) {
 	s := strings.ToLower(title)
 
@@ -162,7 +166,29 @@ func (p *Parser) SaveMetadata() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p.MetadataFile, data, 0644)
+	// Пишем во временный файл рядом и переименовываем: при обрыве
+	// metadata.json останется прежним, а не обрезанным.
+	tmp, err := os.CreateTemp(filepath.Dir(p.MetadataFile), ".metadata-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, p.MetadataFile)
 }
 
 func (p *Parser) LoadOutdated() error {
@@ -205,9 +231,8 @@ func isInfoOrLetterType(docType string) bool {
 	return docType == "info" || docType == "letter"
 }
 
-// Что на сайте ФСТЭК относится к «жизни ведомства», а не к праву:
-// отчёты, планы проверок, результаты мониторинга, декларации и прочее.
-// Консультанту такие файлы в базе знаний только мешают.
+// Служебные материалы ФСТЭК: отчёты, планы проверок, результаты мониторинга,
+// декларации и подобное. Для консультанта они бесполезны, в базу их не берём.
 //
 // Проверяем группами слов: документ считается лишним, если в названии есть
 // все слова группы.
@@ -233,9 +258,9 @@ var junkKeywordGroups = [][]string{
 	{"ваканси"},
 }
 
-// Типы документов, которые тоже не особо нужны. Информационные сообщения и письма -
-// это новости про истекающие сертификаты и уязвимости в конкретных продуктах,
-// а перечни - справочные списки оборудования и бумаг для лицензии.
+// Информационные сообщения, письма и перечни обычно не содержат нормативных
+// требований: это новости об истекающих сертификатах и уязвимостях либо
+// справочные списки. В базу их не включаем.
 var junkDocTypes = []string{
 	"информационное сообщение",
 	"информационное письмо",
@@ -243,11 +268,32 @@ var junkDocTypes = []string{
 	"перечень",
 }
 
+// isUsefulInfoMessage отличает методические разъяснения от новостей.
+// Разъяснения нужны консультанту, новости нет. Содержательные сообщения
+// ФСТЭК имеют номер вида 240/22/879, по нему их и узнаём.
+func isUsefulInfoMessage(title string) bool {
+	t := strings.ToLower(title)
+	if !strings.Contains(t, "информационное сообщение") &&
+		!strings.Contains(t, "информационного сообщения") {
+		return false
+	}
+	if strings.Contains(t, "сертификат") {
+		return false
+	}
+	return strings.Contains(t, "240/")
+}
+
 // junkReason объясняет, почему документ не нужен консультанту.
 // Пустая строка означает «документ нужен, качаем».
 func junkReason(title, docType string) string {
 	t := strings.ToLower(title)
 	d := strings.ToLower(docType)
+
+	// Исключение из исключения: содержательные информационные сообщения
+	// (методические разъяснения, порядок представления сведений) в базе нужны.
+	if isUsefulInfoMessage(t) {
+		return ""
+	}
 
 	for _, tp := range junkDocTypes {
 		if strings.Contains(d, tp) {
@@ -271,10 +317,10 @@ func junkReason(title, docType string) string {
 	return ""
 }
 
-// GenerateSourceID создаёт короткий идентификатор
-// Для информационных сообщений и писем номер игнорируется, используется дата
-// Хоть теперь они и не загружаются, это можно изменить, так как этот функционал
-// вынесен в отдельный блок внутри junkReason
+// GenerateSourceID создаёт короткий идентификатор.
+// Для информационных сообщений и писем номер не используется, берётся дата.
+// Сейчас такие документы отсеиваются в junkReason, но правило оставляем:
+// GenerateSourceID может понадобиться, если фильтр поменяется.
 func GenerateSourceID(title string, docDate string) string {
 	s := cleanText(title)
 	s = strings.ToLower(s)
@@ -293,8 +339,18 @@ func GenerateSourceID(title string, docDate string) string {
 	}
 
 	docNumber := ""
-	// Для информационных сообщений и писем используем дату
-	if !isInfoOrLetterType(docTypeCode) {
+	// Информационным сообщениям с номером 240/xx/yyy берём этот номер:
+	// так идентификатор остаётся узнаваемым, а совпадение дат не мешает.
+	if isInfoOrLetterType(docTypeCode) {
+		// Номер берём из исходного названия: cleanText заменяет косые черты
+		// на пробелы, поэтому в s шаблон 240/xx/yyy уже не найти.
+		re := regexp.MustCompile(`240/(\d+)/(\d+)`)
+		if m := re.FindStringSubmatch(title); len(m) > 2 {
+			docNumber = "240-" + m[1] + "-" + m[2]
+		}
+	}
+	// Для остальных информационных сообщений и писем используем дату
+	if docNumber == "" && !isInfoOrLetterType(docTypeCode) {
 		patterns := []string{
 			`n\s+([\d\-a-zа-яё/]+)`,
 			`№\s*([\d\-a-zа-яё/]+)`,
@@ -434,7 +490,10 @@ func ExtractCategories(title string) []string {
 	s := strings.ToLower(title)
 	categories := []string{}
 
-	categoryMap := []struct{ keywords []string; category string }{
+	categoryMap := []struct {
+		keywords []string
+		category string
+	}{
 		{[]string{"персональных данных", "персональные данные", "персональными данными"}, "персональные данные"},
 		{[]string{"критической информационной инфраструктуры", "критической информационной инфраструктур", "объектов критической информационной инфраструктуры", "значимых объектов критической информационной инфраструктуры"}, "КИИ"},
 		{[]string{"государственной тайне", "государственную тайну", "государственная тайна", "государственной тайны", "сведения, составляющие государственную тайну"}, "государственная тайна"},
@@ -667,7 +726,7 @@ func (p *Parser) ProcessAllDocuments() error {
 				return
 			}
 
-			log.Printf("→ Обработка: %s (id: %s) - проверка на дубликат по хешу", shortTitle, baseID)
+			log.Printf(" Обработка: %s (id: %s) - проверка на дубликат по хешу", shortTitle, baseID)
 
 			if pdfURL == "" {
 				log.Printf("  ⊘ PDF не найден на странице")
@@ -731,7 +790,7 @@ func (p *Parser) ProcessAllDocuments() error {
 			filename := sourceID + ".pdf"
 			localPath = filepath.Join(p.DocsDir, filename)
 
-			log.Printf("→ Обработка: %s (id: %s)", shortTitle, sourceID)
+			log.Printf(" Обработка: %s (id: %s)", shortTitle, sourceID)
 
 			if _, err := os.Stat(localPath); err != nil {
 				log.Printf("  ↓ Скачивание: %s", filename)
@@ -763,10 +822,10 @@ func (p *Parser) ProcessAllDocuments() error {
 		docEntry := Document{
 			SourceID: sourceID, SourceName: fullName, ShortName: shortTitle,
 			Issuer: issuer, IssuerCode: issuerCode, DocType: ExtractDocType(fullName),
-				     DocNumber: ExtractDocNumber(fullName), DocDate: docDateStr,
-				     IsOutdated: isOutdated, SupersededBy: supersededBy, Status: status,
-				     Categories: ExtractCategories(fullName), URL: fullURL, LocalPath: localPath,
-				     Hash: hash, Downloaded: true, LastChecked: time.Now(), SiteUpdated: htmlDate,
+			DocNumber: ExtractDocNumber(fullName), DocDate: docDateStr,
+			IsOutdated: isOutdated, SupersededBy: supersededBy, Status: status,
+			Categories: ExtractCategories(fullName), URL: fullURL, LocalPath: localPath,
+			Hash: hash, Downloaded: true, LastChecked: time.Now(), SiteUpdated: htmlDate,
 		}
 
 		p.Metadata.Documents = append(p.Metadata.Documents, docEntry)
@@ -790,11 +849,11 @@ func (p *Parser) checkSuperseded(sourceID string) *string {
 	return nil
 }
 
-// pruneJunk чистит то, что уже успело скачаться раньше: убирает записи
-// из metadata.json и сами файлы. dryRun=true - только показать список.
-// Удаляем только файлы внутри legal_docs, чтобы случайно
-// не снести что-то по кривому пути из метаданных.
-// Предполагается использование как модуля go run ftsec_parser.go -prune=apply
+// pruneJunk удаляет из metadata.json и с диска документы, которые уже успели
+// скачаться и не прошли фильтр. dryRun=true только показывает список.
+// Удаляем только файлы внутри legal_docs, чтобы не задеть чужие данные
+// из-за ошибочного пути в реестре.
+// Запуск: ./fstec-parser -prune=apply (собранный бинарник).
 func (p *Parser) pruneJunk(dryRun bool) error {
 	if err := p.LoadMetadata(); err != nil {
 		return err
@@ -825,7 +884,15 @@ func (p *Parser) pruneJunk(dryRun bool) error {
 
 		if doc.LocalPath != "" {
 			absPath, absErr := filepath.Abs(doc.LocalPath)
-			if absErr == nil && strings.HasPrefix(absPath, docsRoot) {
+			// Проверяем, что файл действительно внутри legal_docs:
+			// HasPrefix пропустил бы соседний каталог legal_docs_backup.
+			inside := false
+			if absErr == nil {
+				if rel, relErr := filepath.Rel(docsRoot, absPath); relErr == nil {
+					inside = rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+				}
+			}
+			if inside {
 				if rmErr := os.Remove(absPath); rmErr != nil && !os.IsNotExist(rmErr) {
 					log.Printf("  ⚠ Не удалось удалить файл %s: %v", absPath, rmErr)
 				}

@@ -99,8 +99,11 @@ else:
                 if log.get('agent_document'):
                     st.markdown(f"**🎯 Документ агента:** `{log.get('agent_document')}`")
 
-                if log.get('pinned_document'):
-                    st.markdown(f"**📌 Закреплённый документ:** `{log.get('pinned_document')}`")
+                pinned = log.get("pinned_documents") or log.get("pinned_document")
+                if pinned:
+                    if isinstance(pinned, list):
+                        pinned = ", ".join(str(item) for item in pinned)
+                    st.markdown(f"**📌 Закреплённый документ:** `{pinned}`")
 
                 if log.get('sources'):
                     st.markdown("**📚 Источники:**")

@@ -20,24 +20,28 @@ import (
 )
 
 type Document struct {
-	SourceID     string    `json:"source_id"`
-	SourceName   string    `json:"source_name"`
-	ShortName    string    `json:"short_name"`
-	Issuer       string    `json:"issuer"`
-	IssuerCode   string    `json:"issuer_code"`
-	DocType      string    `json:"doc_type"`
-	DocNumber    string    `json:"doc_number"`
-	DocDate      string    `json:"doc_date"`
-	IsOutdated   bool      `json:"is_outdated"`
-	SupersededBy *string   `json:"superseded_by"`
-	Status       string    `json:"status"`
-	Categories   []string  `json:"categories"`
-	URL          string    `json:"url,omitempty"`
-	LocalPath    string    `json:"local_path,omitempty"`
-	Hash         string    `json:"hash,omitempty"`
-	Downloaded   bool      `json:"downloaded"`
-	LastChecked  time.Time `json:"last_checked,omitempty"`
-	SiteUpdated  time.Time `json:"site_updated,omitempty"`
+	SourceID     string  `json:"source_id"`
+	SourceName   string  `json:"source_name"`
+	ShortName    string  `json:"short_name"`
+	Issuer       string  `json:"issuer"`
+	IssuerCode   string  `json:"issuer_code"`
+	DocType      string  `json:"doc_type"`
+	DocNumber    string  `json:"doc_number"`
+	DocDate      string  `json:"doc_date"`
+	IsOutdated   bool    `json:"is_outdated"`
+	SupersededBy *string `json:"superseded_by"`
+	Status       string  `json:"status"`
+	// IsInternal помечает документы организации. Поле пишет внутренний
+	// модуль, парсеры его не создают, но обязаны сохранить при перезаписи
+	// реестра, иначе документ теряет признак внутреннего.
+	IsInternal  bool      `json:"is_internal,omitempty"`
+	Categories  []string  `json:"categories"`
+	URL         string    `json:"url,omitempty"`
+	LocalPath   string    `json:"local_path,omitempty"`
+	Hash        string    `json:"hash,omitempty"`
+	Downloaded  bool      `json:"downloaded"`
+	LastChecked time.Time `json:"last_checked,omitempty"`
+	SiteUpdated time.Time `json:"site_updated,omitempty"`
 }
 
 type Metadata struct {
@@ -94,7 +98,29 @@ func (p *GostParser) SaveMetadata() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p.MetadataFile, data, 0644)
+	// Пишем во временный файл рядом и переименовываем: при обрыве
+	// metadata.json останется прежним, а не обрезанным.
+	tmp, err := os.CreateTemp(filepath.Dir(p.MetadataFile), ".metadata-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, p.MetadataFile)
 }
 
 func (p *GostParser) doGet(url string) (*http.Response, error) {
@@ -140,22 +166,22 @@ func GenerateGostSourceID(form, number string) string {
 	parts := []string{}
 	if form != "" {
 		switch form {
-			case "гост р исо/мэк", "гост р исо-мэк", "гост р исо мэк", "гост-р-исо-мэк":
-				form = "gost-r-iso-iec"
-			case "гост исо/мэк", "гост исо-мэк", "гост исо мэк", "гост-исо-мэк":
-				form = "gost-iso-iec"
-			case "гост р исо", "гост р-исо", "гост-р-исо":
-				form = "gost-r-iso"
-			case "гост исо", "гост-исо":
-				form = "gost-iso-iec"
-			case "гост р", "гостр", "гост-р":
-				form = "gost-r"
-			case "гост":
-				form = "gost"
-			case "р":
-				form = "r"
-			default:
-				form = strings.ReplaceAll(form, " ", "-")
+		case "гост р исо/мэк", "гост р исо-мэк", "гост р исо мэк", "гост-р-исо-мэк":
+			form = "gost-r-iso-iec"
+		case "гост исо/мэк", "гост исо-мэк", "гост исо мэк", "гост-исо-мэк":
+			form = "gost-iso-iec"
+		case "гост р исо", "гост р-исо", "гост-р-исо":
+			form = "gost-r-iso"
+		case "гост исо", "гост-исо":
+			form = "gost-iso-iec"
+		case "гост р", "гостр", "гост-р":
+			form = "gost-r"
+		case "гост":
+			form = "gost"
+		case "р":
+			form = "r"
+		default:
+			form = strings.ReplaceAll(form, " ", "-")
 		}
 		parts = append(parts, form)
 	}
@@ -188,7 +214,10 @@ func ExtractCategories(title string) []string {
 	s := strings.ToLower(title)
 	categories := []string{}
 
-	categoryMap := []struct{ keywords []string; category string }{
+	categoryMap := []struct {
+		keywords []string
+		category string
+	}{
 		{[]string{"криптографическая защита", "криптографических алгоритмов", "криптографические алгоритмы", "шифрование", "электронной цифровой подписи", "хэширования", "блочных шифров"}, "криптография"},
 		{[]string{"беспроводных", "wireless", "ip-сетей", "ip сетей"}, "беспроводные сети"},
 		{[]string{"tls", "транспортного уровня"}, "TLS"},
@@ -264,50 +293,50 @@ func (p *GostParser) ParseGosts() error {
 		nameText := cleanText(cells.Eq(1).Text())
 		formText := cleanText(cells.Eq(2).Text())
 
-			if nameText == "" {
-				return
-			}
+		if nameText == "" {
+			return
+		}
 
-			normalizedNumber := strings.ReplaceAll(numberText, " ", "")
+		normalizedNumber := strings.ReplaceAll(numberText, " ", "")
 
-			// В графе номера иногда приходит «ГОСТ 34.14-2025» целиком.
-			// Обозначение уже есть в форме, поэтому префикс срезаем - иначе
-			// на один стандарт получается два разных id и файл качается дважды
-			rePrefix := regexp.MustCompile(`(?i)^гост(\s*р)?[\s\-]*`)
-			normalizedNumber = rePrefix.ReplaceAllString(normalizedNumber, "")
+		// В графе номера иногда приходит «ГОСТ 34.14-2025» целиком.
+		// Обозначение уже есть в форме, поэтому префикс срезаем: иначе на
+		// один стандарт получаются два идентификатора и файл качается дважды.
+		rePrefix := regexp.MustCompile(`(?i)^гост(\s*р)?[\s\-]*`)
+		normalizedNumber = rePrefix.ReplaceAllString(normalizedNumber, "")
 
-			if normalizedNumber == "" {
-				return
-			}
+		if normalizedNumber == "" {
+			return
+		}
 
-			year := ExtractYear(normalizedNumber)
-			sourceID := GenerateGostSourceID(formText, normalizedNumber)
+		year := ExtractYear(normalizedNumber)
+		sourceID := GenerateGostSourceID(formText, normalizedNumber)
 
-			// Формируем полное название
-			fullName := fmt.Sprintf("%s. %s", formText, nameText)
+		// Формируем полное название
+		fullName := fmt.Sprintf("%s. %s", formText, nameText)
 
-			// Определяем тип документа
-			docType := formText
-			if docType == "" {
-				docType = "Стандарт"
-			}
+		// Определяем тип документа
+		docType := formText
+		if docType == "" {
+			docType = "Стандарт"
+		}
 
-			gost := Document{
-				SourceID:    sourceID,
-				SourceName:  fullName,
-				ShortName:   fmt.Sprintf("%s %s", formText, normalizedNumber),
-					Issuer:      "Росстандарт",
-					IssuerCode:  "rosstandart",
-					DocType:     docType,
-					DocNumber:   normalizedNumber,
-					DocDate:     year,
-					IsOutdated:  false,
-					Status:      "действующий",
-					Categories:  ExtractCategories(nameText),
-					URL:         pdfURL,
-			}
+		gost := Document{
+			SourceID:   sourceID,
+			SourceName: fullName,
+			ShortName:  fmt.Sprintf("%s %s", formText, normalizedNumber),
+			Issuer:     "Росстандарт",
+			IssuerCode: "rosstandart",
+			DocType:    docType,
+			DocNumber:  normalizedNumber,
+			DocDate:    year,
+			IsOutdated: false,
+			Status:     "действующий",
+			Categories: ExtractCategories(nameText),
+			URL:        pdfURL,
+		}
 
-			gosts = append(gosts, gost)
+		gosts = append(gosts, gost)
 	})
 
 	log.Printf("Найдено %d стандартов", len(gosts))
@@ -322,7 +351,7 @@ func (p *GostParser) ParseGosts() error {
 			continue
 		}
 
-		log.Printf("→ Обработка: %s", gost.ShortName)
+		log.Printf(" Обработка: %s", gost.ShortName)
 
 		filename := gost.SourceID + ".pdf"
 		localPath := filepath.Join(p.DocsDir, filename)

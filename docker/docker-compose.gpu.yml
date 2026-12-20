@@ -1,0 +1,28 @@
+# Проброс GPU в контейнер для индексации и расчётов на видеокарте.
+#
+# Подключается к основному compose файлом-надстройкой:
+#   docker compose -f docker/docker-compose.yml \
+#       -f docker/docker-compose.gpu.yml run --rm consultant index
+#
+# Ниже ручной проброс для хостов без NVIDIA Container Toolkit: нужны
+# устройства драйвера и libcuda.so.1 с хоста. Проверено на CachyOS с
+# драйвером 620.85 и RTX 5070 Ti (torch видит CUDA и считает тензоры).
+# Если установлен NVIDIA Container Toolkit с CDI, используйте
+# docker/docker-compose.gpu-cdi.yml (devices nvidia.com/gpu=all).
+# Вариант `gpus: all` на Docker 29 без nvidia-runtime падает с
+# «AMD CDI spec not found»; для него нужен
+# `nvidia-ctk runtime configure --runtime=docker` и перезапуск Docker.
+#
+# Путь к libcuda.so.1 на другом дистрибутиве может отличаться; проверьте:
+#   ldconfig -p | grep libcuda.so.1
+
+services:
+  consultant:
+    devices:
+      - /dev/nvidia0
+      - /dev/nvidiactl
+      - /dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools
+    volumes:
+      - /usr/lib/libcuda.so.1:/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro
+      - /usr/lib/libnvidia-ptxjitcompiler.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:ro

@@ -1,5 +1,10 @@
 import os
+import math
+import time
 import re
+import uuid
+import threading
+import html
 import streamlit as st
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
@@ -9,6 +14,7 @@ from langchain_chroma import Chroma
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.documents import Document
 from sentence_transformers import CrossEncoder
 from rapidfuzz import fuzz, process
 import json
@@ -16,6 +22,12 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 import streamlit.components.v1 as components
+
+# Пути в приложении и на страницах считаются от корня проекта, поэтому
+# запускать Streamlit можно из любого каталога.
+PROJECT_ROOT = Path(__file__).resolve().parent
+os.chdir(PROJECT_ROOT)
+
 load_dotenv()
 
 # Конфигурация страницы
@@ -73,6 +85,16 @@ ISSUER_COLORS = {
     'fsb': {'bg': '#1e3a5f', 'text': 'white', 'icon': '🔐', 'name': 'ФСБ России'},
     'regulator': {'bg': '#0ea5e9', 'text': 'white', 'icon': '🧭', 'name': 'Справочник'},
     'internal': {'bg': '#0f766e', 'text': 'white', 'icon': '🏢', 'name': 'Внутренний документ'},
+    'digital': {'bg': '#2563eb', 'text': 'white', 'icon': '📡', 'name': 'Минцифры России'},
+    'rkn': {'bg': '#dc2626', 'text': 'white', 'icon': '👁️', 'name': 'Роскомнадзор'},
+    'cbr': {'bg': '#059669', 'text': 'white', 'icon': '🏦', 'name': 'Банк России'},
+    'minpromtorg': {'bg': '#7c3aed', 'text': 'white', 'icon': '🏭', 'name': 'Минпромторг России'},
+    'mintrans': {'bg': '#0891b2', 'text': 'white', 'icon': '🚚', 'name': 'Минтранс России'},
+    'minenergo': {'bg': '#ca8a04', 'text': 'white', 'icon': '⚡', 'name': 'Минэнерго России'},
+    'sk': {'bg': '#1d4ed8', 'text': 'white', 'icon': '⚔️', 'name': 'Следственный комитет'},
+    'vs': {'bg': '#6d28d9', 'text': 'white', 'icon': '🏛️', 'name': 'Верховный Суд'},
+    'internal': {'bg': '#0f766e', 'text': 'white', 'icon': '🏢', 'name': 'Документ организации'},
+    'fapsi': {'bg': '#334155', 'text': 'white', 'icon': '🗝️', 'name': 'ФАПСИ'},
     'unknown': {'bg': '#6b7280', 'text': 'white', 'icon': '📄', 'name': 'Неизвестно'}
 }
 
@@ -92,28 +114,29 @@ DOC_TYPE_ICONS = {
 def get_doc_badge(meta):
     """Возвращает HTML-бейдж с иконкой издателя и типа"""
     issuer_code = meta.get('issuer_code', 'unknown')
-    doc_type = meta.get('doc_type', '')
+    doc_type = str(meta.get('doc_type', '') or '')
     is_outdated = meta.get('is_outdated', False)
 
     issuer_info = ISSUER_COLORS.get(issuer_code, ISSUER_COLORS['unknown'])
     doc_icon = DOC_TYPE_ICONS.get(doc_type, '📄')
 
     badge_html = f'<span style="background-color: {issuer_info["bg"]}; color: {issuer_info["text"]}; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{issuer_info["icon"]} {issuer_info["name"]}</span>'
-    badge_html += f'<span style="background-color: #e5e7eb; color: #374151; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{doc_icon} {doc_type}</span>'
+    badge_html += f'<span style="background-color: #e5e7eb; color: #374151; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{doc_icon} {html.escape(doc_type)}</span>'
     if is_outdated:
         badge_html += '<span style="background-color: #fca5a5; color: #991b1b; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem;">⚠️ УСТАРЕЛ</span>'
     return badge_html
 
-# Проверка подключения к llm
+# Проверка подключения к LLM
 def check_llm_server(base_url: str) -> bool:
+    """Проверяет, отвечает ли сервер модели по адресу из LLM_BASE_URL."""
     try:
         import requests
-        url = f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/models"
+        url = f"{base_url.rstrip('/')}/models"
         return requests.get(url, timeout=5).status_code == 200
-    except:
+    except Exception:
         return False
 
-# Кеширование
+# Кэширование
 @st.cache_resource
 def load_models():
     status_placeholder = st.sidebar.empty()
@@ -122,8 +145,10 @@ def load_models():
     llm_base_url = os.getenv("LLM_BASE_URL", "http://localhost:8080/v1")
 
     if not check_llm_server(llm_base_url):
-        status_placeholder.error(f"❌ Нет связи с LLM-сервером")
-        return None, None, None, None
+        status_placeholder.error("❌ Нет связи с LLM-сервером")
+        # Не возвращаем None: иначе Streamlit закэширует неудачную загрузку
+        # и после запуска сервера модели понадобится перезапуск процесса.
+        raise RuntimeError("сервер модели не отвечает")
 
     embeddings = HuggingFaceEmbeddings(
         model_name="BAAI/bge-m3",
@@ -132,91 +157,190 @@ def load_models():
     )
 
     db = Chroma(persist_directory="./chroma_db_legal_advanced", embedding_function=embeddings)
-    reranker_model = CrossEncoder('BAAI/bge-reranker-v2-m3')
+
+    # Переранжировщик по умолчанию пытается занять видеокарту, а там уже
+    # стоит сервер языковой модели: Qwen4 занимает около 13 ГБ из 16,
+    # и загрузка падает с ошибкой нехватки памяти. Поэтому устройство
+    # задаётся явно, а при неудаче выполняется откат на процессор.
+    reranker_device = os.getenv("RERANKER_DEVICE", "").strip().lower()
+    if not reranker_device:
+        # Переранжировщику нужно около 3 ГБ. Если сервер модели занял
+        # почти всю видеопамять, сразу идём на процессор: иначе модель
+        # загрузится, но упадёт на первом же запросе.
+        try:
+            import torch as _torch
+            free_gib = _torch.cuda.mem_get_info()[0] / 1024 ** 3 if _torch.cuda.is_available() else 0
+        except Exception:
+            free_gib = 0
+        needed = float(os.getenv("RERANKER_MIN_FREE_GB", "4"))
+        candidates = ["cuda", "cpu"] if free_gib >= needed else ["cpu"]
+    else:
+        candidates = [reranker_device]
+    reranker_model = None
+    for candidate in candidates:
+        try:
+            reranker_model = CrossEncoder('BAAI/bge-reranker-v2-m3', device=candidate)
+            if candidate == "cpu":
+                print("Переранжировщик работает на процессоре: на видеокарте нет места")
+            break
+        except (RuntimeError, MemoryError, ValueError, AssertionError) as error:
+            if "memory" not in str(error).lower() and candidate != "cpu":
+                # Ошибка не связана с памятью: переходим к следующему варианту
+                continue
+    if reranker_model is None:
+        reranker_model = CrossEncoder('BAAI/bge-reranker-v2-m3', device="cpu")
 
     llm = ChatOpenAI(
         openai_api_key="EMPTY",
         openai_api_base=llm_base_url,
         model_name="qwen",
         temperature=0.1,
-        max_tokens=3000
+        max_tokens=3000,
+        extra_body=({"chat_template_kwargs": {"enable_thinking": False}}
+                    if os.getenv("LLM_NO_THINK", "1") == "1" else None)
     )
 
     status_placeholder.success("✅ Модели загружены")
     return embeddings, db, reranker_model, llm
 
-embeddings, db, reranker_model, llm = load_models()
-
-if llm is None:
-    st.error("⚠️ Не удалось подключиться к LLM-серверу")
+try:
+    embeddings, db, reranker_model, llm = load_models()
+except RuntimeError as error:
+    st.error(f"⚠️ Не удалось подключиться к LLM-серверу: {error}")
     st.stop()
 
 # Настройка логирования
+def _write_json_atomic(path: Path, payload: dict):
+    """Пишет JSON через временный файл, чтобы не оставить обрезанный лог."""
+    tmp_path = path.with_name(path.name + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+_LOG_LOCK = threading.Lock()
+
+
 def get_client_ip():
-    """Получает IP клиента"""
+    """Возвращает адрес клиента, если прокси или Streamlit его передали."""
     try:
-        if hasattr(st, 'context') and hasattr(st.context, 'headers'):
-            forwarded_for = st.context.headers.get('x-forwarded-for', '')
+        if hasattr(st, "context") and hasattr(st.context, "headers"):
+            headers = st.context.headers
+            forwarded_for = headers.get("x-forwarded-for", "")
             if forwarded_for:
-                return forwarded_for.split(',')[0].strip()
-            return st.context.headers.get('remote-addr', 'unknown')
-    except:
+                return forwarded_for.split(",")[0].strip()
+            return headers.get("remote-addr", "unknown")
+    except Exception:
         pass
-    return hashlib.md5(str(st.session_state).encode()).hexdigest()[:8]
+    return "unknown"
+
 
 if "client_ip" not in st.session_state:
     st.session_state.client_ip = get_client_ip()
 
+
+def ensure_session_id() -> str:
+    """Возвращает идентификатор вкладки и сохраняет его в адресе страницы.
+
+    Идентификатор не защищает доступ: страница логов открыта всем, кому
+    доступен интерфейс. Он только разводит файлы разных вкладок и
+    пользователей, чтобы записи не смешивались в один журнал.
+    """
+    session_id = st.session_state.get("_session_id")
+    if session_id:
+        return session_id
+
+    param = st.query_params.get("sid", "")
+    if isinstance(param, list):
+        param = param[0] if param else ""
+    if not re.fullmatch(r"[0-9a-f]{12}", str(param)):
+        param = uuid.uuid4().hex[:12]
+
+    session_id = str(param)
+    st.session_state["_session_id"] = session_id
+    try:
+        st.query_params["sid"] = session_id
+    except Exception:
+        pass
+    return session_id
+
+
+ensure_session_id()
+
 LOG_DIR = Path("./logs")
 LOG_DIR.mkdir(exist_ok=True)
 
+
 def get_session_log_file():
-    """Возвращает путь к файлу лога для текущей сессии"""
+    """Возвращает путь к файлу лога текущей вкладки."""
     client_ip = st.session_state.get("client_ip", "unknown")
-    session_id = st.session_state.get("_session_id", "unknown")
+    session_id = st.session_state.get("_session_id") or ensure_session_id()
     unique_id = f"{client_ip}_{session_id}"
     hashed_id = hashlib.sha256(unique_id.encode()).hexdigest()[:16]
     return LOG_DIR / f"session_{hashed_id}.json"
 
+
+def _new_log_payload(log_file: Path) -> dict:
+    return {
+        "session_hash": log_file.stem.replace("session_", ""),
+        "client_ip": st.session_state.get("client_ip", "unknown"),
+        "started_at": datetime.now().isoformat(),
+        "interactions": [],
+    }
+
+
 def init_log_file():
-    """Инициализирует файл лога для сессии"""
+    """Создаёт файл лога текущей сессии, если его ещё нет."""
     log_file = get_session_log_file()
-    if not log_file.exists():
-        with open(log_file, 'w', encoding='utf-8') as f:
-            json.dump({
-                "session_hash": log_file.stem.replace("session_", ""),
-                "client_ip": st.session_state.get("client_ip", "unknown"),
-                "started_at": datetime.now().isoformat(),
-                "interactions": []
-            }, f, ensure_ascii=False, indent=2)
+    with _LOG_LOCK:
+        if not log_file.exists():
+            _write_json_atomic(log_file, _new_log_payload(log_file))
     return log_file
 
+
 def log_interaction(data: dict):
-    """Добавляет взаимодействие в файл сессии"""
+    """Добавляет взаимодействие в файл сессии."""
     try:
         log_file = get_session_log_file()
-        if log_file.exists():
-            with open(log_file, 'r', encoding='utf-8') as f:
-                log_data = json.load(f)
-        else:
-            log_data = {
-                "session_hash": log_file.stem.replace("session_", ""),
-                "client_ip": st.session_state.get("client_ip", "unknown"),
-                "started_at": datetime.now().isoformat(),
-                "interactions": []
-            }
-        data['timestamp'] = datetime.now().isoformat()
-        data['turn_number'] = len(log_data['interactions']) + 1
-        log_data['interactions'].append(data)
-        with open(log_file, 'w', encoding='utf-8') as f:
-            json.dump(log_data, f, ensure_ascii=False, indent=2)
+        with _LOG_LOCK:
+            if log_file.exists():
+                with open(log_file, "r", encoding="utf-8") as f:
+                    log_data = json.load(f)
+            else:
+                log_data = _new_log_payload(log_file)
+            data["timestamp"] = datetime.now().isoformat()
+            data["turn_number"] = len(log_data["interactions"]) + 1
+            log_data["interactions"].append(data)
+            _write_json_atomic(log_file, log_data)
     except Exception as e:
         print(f"Ошибка логирования: {e}")
+
 
 LOG_FILE = init_log_file()
 
 # История из логов
-def load_history_from_logs(max_messages=5):
+APP_TIMING = os.getenv("APP_TIMING", "0") == "1"
+
+
+def _mark(label, started):
+    """Печатает время этапа, если включён замер (APP_TIMING=1)."""
+    if APP_TIMING:
+        print(f"[timing] {label}: {time.time() - started:.2f} с", flush=True)
+
+
+def count_logged_interactions():
+    """Сколько обменов уже записано в лог текущей сессии."""
+    log_file = get_session_log_file()
+    if not log_file.exists():
+        return 0
+    try:
+        with open(log_file, 'r', encoding='utf-8') as f:
+            return len(json.load(f).get('interactions', []))
+    except Exception:
+        return 0
+
+
+def load_history_from_logs(max_messages=5, skip=0):
     """Загружает историю из последнего лога сессии"""
     log_file = get_session_log_file()
     if not log_file.exists():
@@ -224,7 +348,8 @@ def load_history_from_logs(max_messages=5):
     try:
         with open(log_file, 'r', encoding='utf-8') as f:
             log_data = json.load(f)
-        interactions = log_data.get('interactions', [])
+        # skip отсекает записи, сделанные до очистки контекста
+        interactions = log_data.get('interactions', [])[skip:]
         recent = interactions[-max_messages:]
         history_lines = []
         for interaction in recent:
@@ -237,7 +362,7 @@ def load_history_from_logs(max_messages=5):
     except Exception as e:
         return "История пуста"
 
-# Промты
+# Промпты
 PROMPT_HARD = ChatPromptTemplate.from_template("""Ты - СТРОГИЙ консультант по информационной безопасности.
 
 ПРЕДЫДУЩИЙ КОНТЕКСТ ДИАЛОГА:
@@ -265,7 +390,18 @@ PROMPT_HARD = ChatPromptTemplate.from_template("""Ты - СТРОГИЙ конс
 8. Если вопрос касается устаревшего документа, ОБЯЗАТЕЛЬНО скажи, что документ устарел.
 9. Если приводишь список, каждый пункт должен быть отделён пустой строкой. После последнего пункта списка обязательно поставь разрыв перед продолжением текста.
 10. Если в контексте встречаются математические формулы или обозначения, которые выглядят как опечатки распознавания текста (например, "@i" вместо "Wi" в весовых коэффициентах), интерпретируй их как весовые коэффициенты мер защиты (W_i), но обязательно сделай сноску: "(В исходном документе возможно искажение символа из-за распознавания текста)".
+11. Отвечай ТОЛЬКО на русском языке. Недопустимы слова и вставки на любом другом языке - английском, испанском, немецком и прочих (например, "Additionally", "It specifies", "Scope", "directamente", "However"). Если в исходном фрагменте встретилось слово на другом языке, переведи его. Русскими должны быть и названия критериев: не "Scope применения", а "Область применения". Латинские буквы допустимы только в общепринятых сокращениях и обозначениях: ФСТЭК, ФСБ, ГОСТ, СЗИ, ИС, ПДн, W_i. Не вставляй латинские буквы внутрь русских слов и не склеивай слова разных языков.
+12. Если вопрос просит сравнить документы или выявить различия ("в чём разница", "чем отличается", "сравни"), оформляй ответ таблицей: первая колонка - критерий сравнения по-русски, дальше по одной колонке на каждый документ. Перед таблицей одна вводная строка, после таблицы не более трёх предложений о том, что изменилось по существу. Пример оформления:
 
+| Критерий | Приказ № 17 | Приказ № 117 |
+|---|---|---|
+| Область применения | Только государственные информационные системы | Государственные и иные информационные системы госорганов, учреждений и предприятий |
+| Методы защиты | Криптографические и иные методы | Некриптографические методы прямо названы в пункте 1 |
+
+Если по какому-то критерию в предоставленных фрагментах данных нет, пиши в ячейке "нет данных во фрагментах", а не додумывай. В таблице не более шести строк: оставляй самые существенные критерии, иначе ответ обрывается на середине. Ячейки короткие, до 120 знаков. Не добавляй в таблицу строки "По существу", "Итог", "Вывод", "Различия": вывод о том, что изменилось, пишется после таблицы отдельным абзацем, не более трёх предложений.
+
+13. Вопросы о самом ассистенте ("кто ты", "что ты умеешь", "какой режим включён", "чем ты отличаешься") относятся к тебе и к текущим настройкам, а не к документам. Отвечай о себе, о режиме работы и о своих возможностях; не начинай со слов "мы говорили о документе" и не пересказывай предыдущую тему, если вопрос о тебе.
+14. Понимание вопроса опирается в первую очередь на ПРЕДЫДУЩИЙ КОНТЕКСТ ДИАЛОГА и на сам вопрос. ЗАКРЕПЛЁННЫЙ ДОКУМЕНТ - это уточнение, о каком документе идёт речь, а не тема разговора: не заменяй им тему вопроса и не начинай ответ с напоминания о закреплённом документе, если вопрос не о нём.
 ОТВЕТ:""")
 
 PROMPT_DEFAULT = ChatPromptTemplate.from_template("""Ты - консультант по информационной безопасности.
@@ -289,12 +425,23 @@ PROMPT_DEFAULT = ChatPromptTemplate.from_template("""Ты - консультан
 2. Если закреплён документ - всегда упоминай его статус (действующий/устарел).
 3. Если вопрос касается устаревшего документа, ОБЯЗАТЕЛЬНО скажи, что документ устарел.
 4. Используй КОНТЕКСТ для ответа. Если в контексте есть информация об устаревшем документе и его замене - ОБЯЗАТЕЛЬНО упоминай замену при ответе.
-5. Если в предоставленных фрагментах документов нет прямого ответа - напиши: "В предоставленных фрагментах нормативных документов нет прямого ответа, но вот что мне известно из общих знаний:" и дай ответ.
+5. Если в предоставленных фрагментах документов нет прямого ответа - напиши ровно одну короткую оговорку: "В предоставленных фрагментах нет прямого ответа, привожу сведения из общих знаний." и сразу переходи к существу. Запрещено: повторять оговорку, начинать со слов "Ответ по приказу...", "Согласно приказу...", добавлять заголовки и подзаголовки в начале ответа. Пиши обычными предложениями или списком, без выделения жирным целых строк в качестве заголовков.
 6. ЗАПРЕЩЕНО говорить "в базе нет упоминаний" или "документа нет в базе". Говори только о предоставленных фрагментах.
 7. Уточни, что общие знания могут отличаться от актуальных норм. Это уточнение оформляй КУРСИВОМ и отделяй от основного текста markdown линией "---".
 8. Если приводишь список, каждый пункт должен быть отделён пустой строкой. После последнего пункта списка обязательно поставь разрыв перед продолжением текста.
 9. Если в контексте встречаются математические формулы или обозначения, которые выглядят как опечатки распознавания текста (например, "@i" вместо "Wi" в весовых коэффициентах), интерпретируй их как весовые коэффициенты мер защиты (W_i), но обязательно сделай сноску: "(В исходном документе возможно искажение символа из-за распознавания текста)".
+10. Отвечай ТОЛЬКО на русском языке. Недопустимы слова и вставки на любом другом языке - английском, испанском, немецком и прочих (например, "Additionally", "It specifies", "Scope", "directamente", "However"). Если в исходном фрагменте встретилось слово на другом языке, переведи его. Русскими должны быть и названия критериев: не "Scope применения", а "Область применения". Латинские буквы допустимы только в общепринятых сокращениях: ФСТЭК, ФСБ, ГОСТ, СЗИ, ИС, ПДн, W_i. Не вставляй латинские буквы внутрь русских слов и не склеивай слова разных языков: слово пишется целиком по-русски.
+11. Если вопрос просит сравнить документы или выявить различия ("в чём разница", "чем отличается", "сравни"), оформляй ответ таблицей: первая колонка - критерий сравнения по-русски, дальше по одной колонке на каждый документ. Перед таблицей одна вводная строка, после таблицы не более трёх предложений о том, что изменилось по существу. Пример оформления:
 
+| Критерий | Приказ № 17 | Приказ № 117 |
+|---|---|---|
+| Область применения | Только государственные информационные системы | Государственные и иные информационные системы госорганов, учреждений и предприятий |
+| Методы защиты | Криптографические и иные методы | Некриптографические методы прямо названы в пункте 1 |
+
+Если по какому-то критерию в предоставленных фрагментах данных нет, пиши в ячейке "нет данных во фрагментах", а не додумывай. В таблице не более шести строк, ячейки короткие, до 120 знаков. Не добавляй в таблицу строки "По существу", "Итог", "Вывод": вывод пишется после таблицы отдельным абзацем.
+
+12. Вопросы о самом ассистенте ("кто ты", "что ты умеешь", "какой режим включён", "чем ты отличаешься") относятся к тебе и к текущим настройкам, а не к документам. Отвечай о себе, о режиме работы и о своих возможностях; не начинай со слов "мы говорили о документе" и не пересказывай предыдущую тему, если вопрос о тебе.
+13. Понимание вопроса опирается в первую очередь на ПРЕДЫДУЩИЙ КОНТЕКСТ ДИАЛОГА и на сам вопрос. ЗАКРЕПЛЁННЫЙ ДОКУМЕНТ - это уточнение, о каком документе идёт речь, а не тема разговора: не заменяй им тему вопроса и не начинай ответ с напоминания о закреплённом документе, если вопрос не о нём.
 ОТВЕТ:""")
 
 def find_doc_by_numbers(question, available_docs):
@@ -324,8 +471,9 @@ def find_doc_by_numbers(question, available_docs):
         search_text = f"{doc['source_id']} {doc['source_name']} {doc['short_name']} {doc['doc_number']}".lower()
 
         doc_number = str(doc['doc_number']).strip()
+        doc_digits = re.sub(r'\D', '', doc_number)
         for num in numbers:
-            if doc_number and num == doc_number:
+            if doc_digits and num == doc_digits:
                 score += 200
                 matched_numbers.append(num)
 
@@ -353,12 +501,18 @@ def find_doc_by_numbers(question, available_docs):
             score -= 20
 
         if score > 0:
+            # При явном указании типа документа он важнее номера:
+            # «152-ФЗ» и «приказ № 152» - разные документы.
+            if doc_type and (doc_type in str(doc['doc_type']).lower()
+                             or doc_type in str(doc['source_name']).lower()
+                             or doc_type in str(doc['short_name']).lower()):
+                score += 400
             candidates.append((doc, score, matched_numbers))
 
     candidates.sort(key=lambda x: x[1], reverse=True)
     if candidates:
         best_doc, best_score, matched = candidates[0]
-        st.write(f"🔍 **Кандидаты:** {[(c[0]['source_id'], c[1]) for c in candidates[:3]]}")
+        show_debug_info(f"🔍 Кандидаты: {[(c[0]['source_id'], c[1]) for c in candidates[:3]]}")
         return best_doc['source_id']
     return None
 
@@ -378,10 +532,11 @@ def find_doc_by_agent(question, available_docs, llm):
 
     try:
         chain = agent_prompt | llm | StrOutputParser()
+        # Ответ агента: одна строка с названием, длинная генерация не нужна.
         result = chain.invoke({
             "available_docs": "\n".join(available_docs[:50]),
             "question": question
-        })
+        }, config={"max_tokens": 120})
         result = re.sub(r'<think>.*?</think>', '', result, flags=re.DOTALL).strip()
         result = result.replace("NO_FULL_DOC_NEEDED", "").strip()
         result = result.strip('"').strip("'").strip()
@@ -393,8 +548,39 @@ def find_doc_by_agent(question, available_docs, llm):
         st.warning(f"⚠️ Ошибка агента: {e}")
     return None
 
+DOC_HINT_WORDS = ("приказ", "постановлен", "закон", "гост", "фз", "указ",
+                  "кодекс", "конвенц", "доктрин", "стратеги")
+
+
+def question_names_document(question, available_docs):
+    """Похоже ли, что пользователь явно ссылается на документ.
+
+    Автоподбор документа нужен, когда вопрос называет приказ, ГОСТ
+    или номер. Если же вопрос общий или про сам ассистент, подбирать
+    документ нельзя: в контекст попадёт случайный, и ответ будет
+    ссылаться на него.
+    """
+    text = question.lower()
+    if any(hint in text for hint in DOC_HINT_WORDS):
+        return True
+    # Отдельная цифра ещё не значит, что вопрос о документе: иначе
+    # «требования к 3 уровню защищённости» подтягивают приказ № 3.
+    if re.search(r'(?:№|N|No\.?)\s*\d', question, re.IGNORECASE):
+        return True
+    # точное упоминание короткого названия из базы
+    for doc in available_docs:
+        for key in ("short_name", "source_name"):
+            name = (doc.get(key) or "").strip().lower()
+            if len(name) > 6 and name in text:
+                return True
+    return False
+
+
 def find_best_matching_doc(question, available_docs, llm):
     """Гибридный поиск: сначала числа, потом агент"""
+    if not question_names_document(question, available_docs):
+        return None
+
     number_match = find_doc_by_numbers(question, available_docs)
     if number_match:
         return number_match
@@ -449,10 +635,65 @@ def clean_think_tags(text):
     """Удаляет теги <think>...<\/think>"""
     import re
     cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
-    cleaned = re.sub(r'\n\s*\n', '\n', cleaned).strip()
+    # Пустая строка между пунктами списка нужна и промту, и читателю,
+    # поэтому сжимаем только три и более переноса подряд.
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
     if cleaned.startswith("Ответ:"):
         cleaned = cleaned[len("Ответ:"):].strip()
     return cleaned
+
+def fix_comparison_tables(text):
+    """Переносит строку-итог из таблицы в текст под ней.
+
+    Модель любит завершать таблицу сравнения строкой с длинным текстом
+    в одной ячейке (иногда с меткой "По существу"). Читается это плохо,
+    а при ограничении длины ответ обрывается посреди строки. Поэтому
+    такую строку снимаем из таблицы и печатаем обычным абзацем.
+    """
+    import re
+    lines = text.split("\n")
+    result, i = [], 0
+    label_re = re.compile(r'^\**\s*(по существу|итог|вывод|различия)\b', re.IGNORECASE)
+
+    def cells_of(line):
+        return [c.strip().strip("*").strip() for c in line.strip().strip("|").split("|")]
+
+    while i < len(lines):
+        line = lines[i]
+        if not line.lstrip().startswith("|"):
+            result.append(line)
+            i += 1
+            continue
+
+        # собрать блок подряд идущих строк таблицы
+        block = []
+        while i < len(lines) and lines[i].lstrip().startswith("|"):
+            block.append(lines[i])
+            i += 1
+
+        # последняя строка блока: ячеек меньше, чем в заголовке
+        if len(block) >= 3:
+            header_cells = len([c for c in cells_of(block[0]) if c])
+            last = block[-1]
+            cells = [c for c in cells_of(last) if c]
+            body = cells[0] if cells else ""
+            is_summary = len(cells) == 1 and (header_cells >= 2 or label_re.match(body))
+            if is_summary:
+                block = block[:-1]
+                result.extend(block)
+                if result and result[-1].strip():
+                    result.append("")
+                result.append(body if label_re.match(body) else f"По существу: {body}")
+                continue
+
+        result.extend(block)
+        # Строка сразу после таблицы прилипает к ней и попадает внутрь
+        # таблицы при отрисовке. Пустая строка её отсекает.
+        if i < len(lines) and lines[i].strip() and not lines[i].lstrip().startswith("|"):
+            result.append("")
+
+    return "\n".join(result)
+
 
 def clean_markdown_headers(text):
     """Удаляет markdown-заголовки из текста, оставляя только содержимое"""
@@ -479,8 +720,6 @@ def display_document_content(doc):
         st.markdown("📊 **Таблица**")
 
         # Показываем HTML версию
-        if 'table_html' in meta:
-            st.markdown(meta['table_html'], unsafe_allow_html=True)
     else:
         # Обычный текст
         st.text(content)
@@ -534,14 +773,16 @@ def get_full_document_chunks(source_name, query, embeddings, top_k=15):
     """Загружает чанки документа и отбирает самые релевантные вопросу"""
     try:
         collection = db._collection
-        results = collection.get(where={"source_id": source_name})
+        # Эмбеддинги фрагментов уже посчитаны при индексации: берём их
+        # из базы, а не считаем заново на процессоре (это занимало до 15 с).
+        results = collection.get(where={"source_id": source_name},
+                                 include=["documents", "metadatas", "embeddings"])
 
         if not results['documents']:
             return None, []
 
         full_meta = results['metadatas'][0] if results['metadatas'] else {}
 
-        from langchain_core.documents import Document
         doc_chunks = []
         for i, content in enumerate(results['documents']):
             chunk_meta = results['metadatas'][i] if i < len(results['metadatas']) else full_meta
@@ -551,8 +792,14 @@ def get_full_document_chunks(source_name, query, embeddings, top_k=15):
             ))
 
         query_embedding = embeddings.embed_query(query)
-        chunk_embeddings = embeddings.embed_documents([doc.page_content for doc in doc_chunks])
-        similarities = cosine_similarity([query_embedding], chunk_embeddings)[0]
+        stored = results.get('embeddings')
+        if stored is not None and len(stored) == len(doc_chunks):
+            chunk_embeddings = np.array(stored, dtype=np.float32)
+            similarities = cosine_similarity([np.array(query_embedding, dtype=np.float32)],
+                                             chunk_embeddings)[0]
+        else:
+            chunk_embeddings = embeddings.embed_documents([doc.page_content for doc in doc_chunks])
+            similarities = cosine_similarity([query_embedding], chunk_embeddings)[0]
 
         top_indices = np.argsort(similarities)[::-1][:top_k]
         selected_docs = [doc_chunks[i] for i in top_indices]
@@ -560,6 +807,12 @@ def get_full_document_chunks(source_name, query, embeddings, top_k=15):
     except Exception as e:
         st.error(f"Ошибка загрузки документа: {e}")
         return None, []
+
+@st.cache_resource(show_spinner=False)
+def _available_documents_cached():
+    """Список документов с метаданными: читается из базы один раз."""
+    return get_available_documents_with_metadata()
+
 
 def get_available_documents_with_metadata():
     """Возвращает список документов с метаданными"""
@@ -587,10 +840,120 @@ def get_available_documents_with_metadata():
         st.error(f"Ошибка получения метаданных: {e}")
         return []
 
-def rerank_docs(docs, query, reranker_model, top_k=2):
+# Гибридный поиск: векторный и лексический (BM25), слияние через RRF
+# Векторный поиск плохо находит точные обозначения (УПД.6, номера пунктов),
+# лексический плохо понимает перефразирование. Вместе они дают больше
+# попаданий, чем каждый по отдельности.
+
+_STOP_WORDS = set("""и в во не что он на я с со как а то все она так его но да ты к у же вы за бы
+по только ее мне было вот от меня еще нет о из ему теперь когда даже ну вдруг ли если уже
+или ни быть был него до вас нибудь опять уж вам ведь там потом себя ничего ей может они
+тут где есть надо ней для мы тебя их чем была сам чтоб без будто чего раз тоже себе под
+будет ж тогда кто этот того потому этого какой совсем ним здесь этом один почти мой тем
+чтобы нее сейчас были куда зачем всех никогда можно при наконец два об другой хоть после
+над больше тот через эти нас про всего них какая много разве три эту моя впрочем хорошо
+свою этой перед иногда лучше чуть том нельзя такой им более всегда конечно всю между это""".split())
+
+
+def _tokens(text):
+    words = re.findall(r"[а-яёa-z0-9]+", text.lower().replace("ё", "е"))
+    return [w[:6] for w in words if len(w) > 3 and w not in _STOP_WORDS]
+
+
+class BM25Index:
+    """BM25 без внешних зависимостей"""
+
+    def __init__(self, corpus, k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.doc_len = [len(d) for d in corpus]
+        self.avg_len = sum(self.doc_len) / max(1, len(corpus))
+        df = {}
+        for doc in corpus:
+            for word in set(doc):
+                df[word] = df.get(word, 0) + 1
+        total = len(corpus)
+        self.idf = {w: math.log((total - n + 0.5) / (n + 0.5) + 1) for w, n in df.items()}
+        self.tf = []
+        for doc in corpus:
+            counts = {}
+            for word in doc:
+                counts[word] = counts.get(word, 0) + 1
+            self.tf.append(counts)
+
+    def scores(self, query):
+        result = [0.0] * len(self.tf)
+        for word in query:
+            idf = self.idf.get(word)
+            if idf is None:
+                continue
+            for i, counts in enumerate(self.tf):
+                freq = counts.get(word, 0)
+                if not freq:
+                    continue
+                norm = freq * (self.k1 + 1) / (
+                    freq + self.k1 * (1 - self.b + self.b * self.doc_len[i] / self.avg_len))
+                result[i] += idf * norm
+        return result
+
+
+@st.cache_resource(show_spinner=False)
+def get_lexical_index():
+    """Тексты базы и BM25-индекс: строятся один раз на процесс."""
+    collection = db._collection
+    data = collection.get(include=["documents", "metadatas"])
+    documents = data["documents"] or []
+    metadatas = data["metadatas"] or []
+    index = BM25Index([_tokens(d) for d in documents])
+    return documents, metadatas, index
+
+
+def hybrid_search(query, k=10, pool=60, extra_queries=()):
+    """Возвращает k фрагментов: слияние векторной и лексической выдачи (RRF).
+
+    extra_queries: дополнительные формулировки того же вопроса. Поиск
+    по двум формулировкам даёт больше попаданий: одна уводит запрос
+    в сторону, вторая добирает пропущенное.
+    """
+    documents, metadatas, index = get_lexical_index()
+    queries = [query] + [q for q in extra_queries if q and q != query]
+
+    fused, scores_map = {}, {}
+    for text in queries:
+        for position, document in enumerate(db.similarity_search(text, k=pool), 1):
+            fused[document.page_content] = document
+            scores_map[document.page_content] = scores_map.get(document.page_content, 0.0) + 1.0 / (60 + position)
+        scores = index.scores(_tokens(text))
+        lexical_order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:pool]
+        for position, idx in enumerate(lexical_order, 1):
+            content = documents[idx]
+            if content not in fused:
+                fused[content] = Document(page_content=content, metadata=metadatas[idx] or {})
+            scores_map[content] = scores_map.get(content, 0.0) + 1.0 / (60 + position)
+
+    ordered = sorted(scores_map, key=scores_map.get, reverse=True)[:k]
+    return [fused[content] for content in ordered]
+
+
+def rerank_docs(docs, query, reranker_model, top_k=2, max_chars=600):
+    """Переранжирует фрагменты.
+
+    Текст фрагмента обрезается: кросс-кодировщик всё равно оценивает
+    релевантность по началу, а на процессоре длинные пары считаются
+    в разы дольше. Без обрезки ранжирование занимало 11-13 секунд.
+    """
     if not docs: return []
-    pairs = [[query, doc.page_content] for doc in docs]
-    scores = reranker_model.predict(pairs)
+    pairs = [[query, doc.page_content[:max_chars]] for doc in docs]
+    try:
+        scores = reranker_model.predict(pairs, batch_size=8)
+    except Exception as error:
+        if "out of memory" not in str(error).lower():
+            raise
+        # Переранжировщик занял видеокарту, но при работе места не хватило:
+        # переводим его на процессор и повторяем. Ответ будет медленнее,
+        # но пользователь его получит.
+        print("Переранжировщик переведён на процессор: на видеокарте нет места", flush=True)
+        reranker_model.to("cpu")
+        scores = reranker_model.predict(pairs, batch_size=8)
     scored_docs = sorted(zip(docs, scores), key=lambda x: x[1], reverse=True)
     return [doc for doc, score in scored_docs[:top_k]]
 
@@ -604,11 +967,11 @@ query_rewrite_prompt = ChatPromptTemplate.from_template("""Ты - помощни
 Поисковый запрос (только ключевые слова):""")
 rewrite_chain = query_rewrite_prompt | llm | StrOutputParser()
 
-# ===== ФУНКЦИИ ДЛЯ РАБОТЫ С УСТАРЕВШИМИ ДОКУМЕНТАМИ =====
+# Работа с устаревшими документами
 
-@st.cache_data
+@st.cache_data(ttl=60)
 def load_metadata_and_outdated():
-    """Загружает metadata.json и outdated.json с кэшированием"""
+    """Загружает metadata.json и outdated.json с кэшированием на минуту."""
     meta_path = Path("./docs_parser/metadata.json")
     outdated_path = Path("./docs_parser/outdated.json")
 
@@ -627,11 +990,23 @@ def load_metadata_and_outdated():
             for item in data.get('outdated', []):
                 outdated[item['source_id']] = item
 
+    # Список устаревших важнее того, что осталось в реестре после парсеров:
+    # иначе интерфейс и блок замены могут считать документ действующим.
+    for source_id, item in outdated.items():
+        doc = metadata.get(source_id)
+        if doc is None:
+            continue
+        doc["is_outdated"] = True
+        doc["status"] = "утратил силу"
+        doc["superseded_by"] = item.get("superseded_by", "")
+        doc["outdated_reason"] = item.get("reason", "")
+        doc["outdated_date"] = item.get("outdated_date", "")
+
     return metadata, outdated
 
 
 def find_outdated_docs_in_question(question, metadata):
-    """Ищет в вопросе упоминания устаревших документов по номерам и ключевым словам"""
+    """Ищет в вопросе упоминания устаревших документов по номеру и типу."""
     import re
 
     # Извлекаем числа из вопроса
@@ -655,7 +1030,8 @@ def find_outdated_docs_in_question(question, metadata):
         if not doc.get('is_outdated'):
             continue
 
-        # Проверяем совпадение по номеру
+        # Сравниваем номер целиком. Поиск числа подстрокой в названии
+        # давал ложные срабатывания: «3 уровень» находился в «2013».
         doc_number = str(doc.get('doc_number', '')).strip()
         for num in numbers:
             if doc_number and num == doc_number:
@@ -667,17 +1043,6 @@ def find_outdated_docs_in_question(question, metadata):
                 else:
                     found_outdated.append(source_id)
                     break
-
-        # Проверяем по короткому названию
-        short_name = doc.get('short_name', '').lower()
-        if short_name and any(num in short_name for num in numbers):
-            if doc_type:
-                if doc_type in doc.get('doc_type', '').lower() or doc_type in doc.get('source_name', '').lower():
-                    if source_id not in found_outdated:
-                        found_outdated.append(source_id)
-            else:
-                if source_id not in found_outdated:
-                    found_outdated.append(source_id)
 
     return found_outdated
 
@@ -712,13 +1077,17 @@ def get_outdated_doc_context(source_id, metadata, outdated):
     return "\n".join(lines)
 
 
-# ===== КОНЕЦ ФУНКЦИЙ ДЛЯ УСТАРЕВШИХ ДОКУМЕНТОВ =====
+# Конец блока про устаревшие документы
 
 # Инициализация сессии
 if "messages" not in st.session_state: st.session_state.messages = []
 if "formality" not in st.session_state: st.session_state.formality = "🛡️ Строгий (только контекст)"
 if "last_document" not in st.session_state: st.session_state.last_document = None
-if "pinned_document" not in st.session_state: st.session_state.pinned_document = None
+if "pinned_documents" not in st.session_state:
+    # Раньше закреплялся один документ; переносим его в список, чтобы
+    # сохранённые сессии не теряли выбор.
+    legacy = st.session_state.pop("pinned_document", None)
+    st.session_state.pinned_documents = [legacy] if legacy else []
 
 # Боковая панель
 with st.sidebar:
@@ -737,7 +1106,7 @@ with st.sidebar:
 
     st.subheader("Поиск")
     top_k_retrieval = st.slider("Документов для поиска", 3, 10, 5, 1)
-    top_k_rerank = st.slider("Документов после реранкинга", 1, 5, 2, 1)
+    top_k_rerank = st.slider("Документов после реранкинга", 2, 8, 6, 1)
 
     st.subheader("Память диалога")
     history_depth = st.slider(
@@ -749,6 +1118,22 @@ with st.sidebar:
         help="Сколько последних сообщений учитывать в контексте"
     )
 
+    # Очистка контекста: история берётся из журнала, поэтому запоминаем,
+    # сколько записей уже было, и дальше читаем только новые.
+    if st.button("🧹 Очистить контекст", use_container_width=True,
+                 help="Начинает диалог с чистого листа: прошлые вопросы "
+                      "и ответы перестают попадать в контекст"):
+        st.session_state.history_skip = count_logged_interactions()
+        st.session_state.messages = []
+        st.session_state.pop("last_document", None)
+        st.rerun()
+    _skip = st.session_state.get("history_skip", 0)
+    _since_clear = max(0, count_logged_interactions() - _skip)
+    _used = min(_since_clear, history_depth)
+    st.caption(f"Контекст диалога: {_used} из {history_depth} обменов"
+               + (f" (в журнале {_since_clear}, учитываются последние)"
+                  if _since_clear > history_depth else ""))
+
     # Диагностика
     st.subheader("🛠 Диагностика")
     st.checkbox(
@@ -759,42 +1144,66 @@ with st.sidebar:
              "Обычному пользователю они не нужны."
     )
 
-    # Закрепление документа
-    st.subheader("📌 Закреплённый документ")
-    if st.session_state.get("pinned_document"):
-        pinned_doc = st.session_state.pinned_document
+    # Закрепление документов. Их может быть несколько: при сравнении
+    # двух редакций или перечислении номеров удобно держать оба в контексте.
+    st.subheader("📌 Закреплённые документы")
+    pinned_list = st.session_state.get("pinned_documents", [])
+
+    if pinned_list:
         collection = db._collection
-        results = collection.get(where={"source_id": pinned_doc}, limit=1)
-        if results['metadatas']:
+        for position, pinned_doc in enumerate(list(pinned_list)):
+            results = collection.get(where={"source_id": pinned_doc}, limit=1)
+            if not results['metadatas']:
+                pinned_list.remove(pinned_doc)
+                continue
             meta = results['metadatas'][0]
             badges = get_doc_badge(meta)
-            st.markdown(f"{badges} **{meta.get('short_name', '')}**", unsafe_allow_html=True)
+            st.markdown(f"{badges} **{html.escape(str(meta.get('short_name', '')))}**", unsafe_allow_html=True)
             if meta.get('is_outdated'):
-                st.error(f"⚠️ Устарел с {meta.get('outdated_date', '')}")
-                if meta.get('superseded_by'):
-                    st.info(f"Заменён на: {meta.get('superseded_by')}")
+                # Дата, причина и документ-замена хранятся в реестре, в векторной
+                # базе их может не быть: показываем то, что удалось найти.
+                registry_meta, outdated_registry = load_metadata_and_outdated()
+                outdated_info = outdated_registry.get(pinned_doc, {})
+                outdated_date = meta.get('outdated_date') or outdated_info.get('outdated_date') or ''
+                outdated_reason = meta.get('outdated_reason') or outdated_info.get('reason') or ''
+                superseded_by = outdated_info.get('superseded_by') or meta.get('superseded_by')
+                st.error("⚠️ Устарел" + (f" с {outdated_date}" if outdated_date else ""))
+                if outdated_reason:
+                    st.caption(outdated_reason)
+                if superseded_by:
+                    superseded_name = (registry_meta.get(superseded_by) or {}).get('short_name', superseded_by)
+                    st.info(f"Заменён на: {superseded_name}")
             else:
                 st.success("✅ Действующий")
-            if st.button("📌 Открепить"):
-                st.session_state.pinned_document = None
+            if st.button("📌 Открепить", key=f"unpin_{position}_{pinned_doc}"):
+                pinned_list.remove(pinned_doc)
                 st.rerun()
+        st.caption(f"Закреплено документов: {len(pinned_list)}")
     else:
-        st.markdown("Документ не закреплён")
-        search_doc = st.text_input("🔍 Найти документ для закрепления", placeholder="Введите номер или название...")
-        if search_doc:
-            available_docs = get_available_documents_with_metadata()
-            found_id = find_document_by_number(search_doc, available_docs)
-            if not found_id:
-                for doc_meta in available_docs:
-                    if search_doc.lower() in doc_meta.get('short_name', '').lower():
-                        found_id = doc_meta.get('source_id')
-                        break
-            if found_id:
-                st.session_state.pinned_document = found_id
-                st.success("✅ Документ закреплён!")
-                st.rerun()
-            else:
-                st.warning("❌ Документ не найден")
+        st.markdown("Документы не закреплены")
+
+    search_doc = st.text_input(
+        "🔍 Добавить документ к закреплённым",
+        placeholder="Введите номер или название...",
+        key="pin_search",
+    )
+    if search_doc:
+        available_docs = get_available_documents_with_metadata()
+        found_id = find_document_by_number(search_doc, available_docs)
+        if not found_id:
+            for doc_meta in available_docs:
+                if search_doc.lower() in doc_meta.get('short_name', '').lower():
+                    found_id = doc_meta.get('source_id')
+                    break
+        if found_id and found_id not in pinned_list:
+            pinned_list.append(found_id)
+            st.session_state.pinned_documents = pinned_list
+            st.success("✅ Документ закреплён!")
+            st.rerun()
+        elif found_id:
+            st.info("Этот документ уже закреплён")
+        else:
+            st.warning("❌ Документ не найден")
 
     # Статистика
     st.markdown("---")
@@ -847,7 +1256,7 @@ for message in st.session_state.messages:
                 badges = get_doc_badge(meta)
                 agent_marker = " 🤖" if is_agent_loaded else ""
 
-                st.markdown(f"{i}. {badges} **{short_name}**{agent_marker}", unsafe_allow_html=True)
+                st.markdown(f"{i}. {badges} **{html.escape(str(short_name))}**{agent_marker}", unsafe_allow_html=True)
 
                 with st.expander("📄 Показать содержимое", expanded=False):
                     st.markdown(f"**Полное название:** {meta.get('source_name', 'Неизвестно')}")
@@ -856,7 +1265,7 @@ for message in st.session_state.messages:
                     st.markdown(f"**Статус:** {meta.get('status', 'неизвестно')}")
 
                     if is_outdated:
-                        st.markdown(f'<div class="outdated-warning">⚠️ Документ утратил силу. {meta.get("outdated_reason", "")}</div>', unsafe_allow_html=True)
+                        st.markdown(f'<div class="outdated-warning">⚠️ Документ утратил силу. {html.escape(str(meta.get("outdated_reason", "")))}</div>', unsafe_allow_html=True)
                         if meta.get('superseded_by'):
                             st.markdown(f"**Заменён на:** {meta.get('superseded_by')}")
 
@@ -884,41 +1293,65 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
 
     with st.chat_message("assistant"):
         try:
-            pinned_doc = st.session_state.get("pinned_document")
-            history_text = load_history_from_logs(max_messages=history_depth)
+            pinned_docs = st.session_state.get("pinned_documents", [])
+            history_text = load_history_from_logs(
+                max_messages=history_depth,
+                skip=st.session_state.get("history_skip", 0)
+            )
 
-            # Формируем информацию о закреплённом документе
+            # Информация о закреплённых документах: их может быть несколько,
+            # тогда модель сравнивает редакции и явно называет статус каждого.
             pinned_doc_info = ""
-            if pinned_doc:
+            if pinned_docs:
                 collection = db._collection
-                results = collection.get(where={"source_id": pinned_doc}, limit=1)
-                if results['metadatas']:
+                blocks = []
+                for pinned_doc in pinned_docs:
+                    results = collection.get(where={"source_id": pinned_doc}, limit=1)
+                    if not results['metadatas']:
+                        continue
                     meta = results['metadatas'][0]
-                    pinned_doc_info = f"- Название: {meta.get('short_name', meta.get('source_name', ''))}\n"
-                    pinned_doc_info += f"- Статус: {meta.get('status', 'неизвестно')}\n"
+                    block = f"- Название: {meta.get('short_name', meta.get('source_name', ''))}\n"
+                    block += f"- Статус: {meta.get('status', 'неизвестно')}\n"
                     if meta.get('is_outdated'):
-                        pinned_doc_info += f"⚠️ ВНИМАНИЕ: Документ УСТАРЕЛ"
-                        if meta.get('outdated_date'):
-                            pinned_doc_info += f" с {meta.get('outdated_date')}"
-                        if meta.get('outdated_reason'):
-                            pinned_doc_info += f". {meta.get('outdated_reason')}"
-                        if meta.get('superseded_by'):
-                            pinned_doc_info += f". Заменён на: {meta.get('superseded_by')}"
-                    pinned_doc_info += "\n"
+                        registry_meta, outdated_registry = load_metadata_and_outdated()
+                        outdated_info = outdated_registry.get(pinned_doc, {})
+                        outdated_date = meta.get('outdated_date') or outdated_info.get('outdated_date') or ''
+                        outdated_reason = meta.get('outdated_reason') or outdated_info.get('reason') or ''
+                        superseded_by = outdated_info.get('superseded_by') or meta.get('superseded_by')
+                        block += "⚠️ ВНИМАНИЕ: Документ УСТАРЕЛ"
+                        if outdated_date:
+                            block += f" с {outdated_date}"
+                        if outdated_reason:
+                            block += f". {outdated_reason}"
+                        if superseded_by:
+                            superseded_name = (registry_meta.get(superseded_by) or {}).get('short_name', superseded_by)
+                            block += f". Заменён на: {superseded_name}"
+                    blocks.append(block)
+                if blocks:
+                    pinned_doc_info = "\n".join(blocks) + "\n"
+                    if len(blocks) > 1:
+                        pinned_doc_info += ("Закреплено несколько документов: сравни их между собой "
+                                            "и укажи статус каждого.\n")
 
             last_doc = st.session_state.last_document or "Не указан"
 
             # 1. Обычный RAG
+            _t0 = time.time()
             with st.spinner("🔄 Переформулирую запрос..."):
                 raw_rewritten = rewrite_chain.invoke({"question": prompt_text, "history": history_text, "pinned_document_info": pinned_doc_info})
                 clean_rewritten = re.sub(r'<think>.*?</think>', '', raw_rewritten, flags=re.DOTALL).strip()
                 if "Поисковый запрос:" in clean_rewritten:
                     clean_rewritten = clean_rewritten.split("Поисковый запрос:")[-1].strip()
 
+            _mark("переформулировка", _t0); _t1 = time.time()
             with st.spinner("🔍 Поиск и реранкинг..."):
                 search_k = max(top_k_retrieval, 10)
-                docs = db.as_retriever(search_kwargs={"k": search_k}).invoke(clean_rewritten)
+                _t_search = time.time()
+                docs = hybrid_search(clean_rewritten, k=search_k, extra_queries=(prompt_text,))
+                _mark("  поиск", _t_search)
+                _t_rerank = time.time()
                 reranked_docs = rerank_docs(docs, prompt_text, reranker_model, top_k_rerank)
+                _mark("  переранжирование", _t_rerank)
                 context = format_docs(reranked_docs)
 
             if len(docs) < 3:
@@ -928,17 +1361,19 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                     docs = expanded_docs
                     show_debug_info(f"✅ Найдено {len(docs)} дополнительных фрагментов")
 
+            _mark("поиск и переранжирование", _t1); _t2 = time.time()
             # 2. Агентная проверка
             with st.spinner("🤖 Анализирую запрос..."):
-                available_docs = get_available_documents_with_metadata()
+                available_docs = _available_documents_cached()
 
                 # Собираем все документы для контекста
                 all_matched_docs = []
 
-                # Если документ закреплён - добавляем его
-                if pinned_doc:
-                    show_debug_info(f"📌 Используем закреплённый документ: {pinned_doc}")
-                    all_matched_docs.append(pinned_doc)
+                # Закреплённые документы всегда попадают в контекст
+                for pinned_doc in pinned_docs:
+                    if pinned_doc not in all_matched_docs:
+                        show_debug_info(f"📌 Используем закреплённый документ: {pinned_doc}")
+                        all_matched_docs.append(pinned_doc)
 
                 # Ищем дополнительные документы по числам из вопроса
                 additional_doc = find_best_matching_doc(prompt_text, available_docs, llm)
@@ -952,20 +1387,29 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                 agent_mode = all_matched_docs[0] if all_matched_docs else None
 
                 if all_matched_docs:
-                    all_chunks = []
+                    # Фрагменты собираем по документам отдельно: при сравнении
+                    # двух закреплённых документов в контекст должны попасть оба,
+                    # иначе второй обрежется общим ограничением длины.
+                    chunks_by_doc = {}
+                    per_doc_k = 10 if len(all_matched_docs) == 1 else max(4, 20 // len(all_matched_docs))
                     for doc_id in all_matched_docs:
                         with st.spinner(f"📥 Загружаю документ: {doc_id}..."):
                             selected_chunks, scores = get_full_document_chunks(
-                                doc_id, prompt_text, embeddings, top_k=10  # Меньше чанков на документ
+                                doc_id, prompt_text, embeddings, top_k=per_doc_k
                             )
                             if selected_chunks:
                                 avg_score = sum(scores) / len(scores) if scores else 0
                                 if avg_score >= 0.25:
-                                    all_chunks.extend(selected_chunks)
+                                    chunks_by_doc[doc_id] = selected_chunks
                                     show_debug_info(f"✅ Загружен {doc_id} ({len(selected_chunks)} фрагментов)")
 
-                    if all_chunks:
-                        full_doc_context = format_docs(all_chunks, max_chars=12000)
+                    if chunks_by_doc:
+                        if len(chunks_by_doc) == 1:
+                            full_doc_context = format_docs(next(iter(chunks_by_doc.values())), max_chars=12000)
+                        else:
+                            share = max(6000, 20000 // len(chunks_by_doc))
+                            parts = [format_docs(chunks, max_chars=share) for chunks in chunks_by_doc.values()]
+                            full_doc_context = "\n\n".join(parts)
                         context = full_doc_context
                 else:
                     show_debug_info("🔍 Конкретный документ не упоминается, использую обычный RAG")
@@ -994,6 +1438,7 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                         else:
                             context = outdated_info
 
+            _mark("агентный этап", _t2); _t3 = time.time()
             # 3. Генерация ответа
             with st.spinner("⚡ Генерация ответа..."):
                 current_temp = 0.0 if formality == "🛡️ Строгий (только контекст)" else 0.1
@@ -1006,10 +1451,15 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                     "history": history_text,
                     "last_document": last_doc,
                     "pinned_document_info": pinned_doc_info
-                }, config={"temperature": current_temp})
+                }, config={"temperature": current_temp,
+                           # Ответ консультанта редко превышает 700 токенов;
+                           # ограничение срезает «хвост» и время ожидания.
+                           "max_tokens": int(os.getenv("ANSWER_MAX_TOKENS", "1600"))})
 
+                _mark("генерация", _t3)
                 clean_result = clean_think_tags(result)
                 clean_result = clean_markdown_headers(clean_result)
+                clean_result = fix_comparison_tables(clean_result)
                 if clean_result.startswith("Ответ:"):
                     clean_result = clean_result[len("Ответ:"):].strip()
 
@@ -1034,7 +1484,11 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
 
             if docs:
                 st.markdown("---\n**📚 Найденные документы:**")
-                for i, doc in enumerate(docs[:top_k_retrieval], 1):
+                # Справочник-навигатор не документ: он идёт в контекст как
+                # мета-информация, но в списке источников только мешает.
+                visible_docs = [d for d in docs[:top_k_retrieval]
+                                if d.metadata.get('source_id') != 'navigator']
+                for i, doc in enumerate(visible_docs, 1):
                     source_text = " ".join(doc.page_content.split())
                     meta = doc.metadata
 
@@ -1045,12 +1499,12 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                     doc_icon = DOC_TYPE_ICONS.get(doc_type, '📄')
 
                     badges_html = f'<span style="background-color: {issuer_info["bg"]}; color: {issuer_info["text"]}; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{issuer_info["icon"]} {issuer_info["name"]}</span>'
-                    badges_html += f'<span style="background-color: #e5e7eb; color: #374151; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{doc_icon} {doc_type}</span>'
+                    badges_html += f'<span style="background-color: #e5e7eb; color: #374151; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; margin-right: 0.5rem;">{doc_icon} {html.escape(str(doc_type))}</span>'
                     if is_outdated:
                         badges_html += '<span style="background-color: #fca5a5; color: #991b1b; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem;">⚠️ УСТАРЕЛ</span>'
 
                     short_name = meta.get('short_name', meta.get('source_id', 'Неизвестно'))
-                    st.markdown(f'{i}. {badges_html} {short_name}', unsafe_allow_html=True)
+                    st.markdown(f'{i}. {badges_html} {html.escape(str(short_name))}', unsafe_allow_html=True)
 
                     with st.expander("📄 Показать содержимое"):
                         st.markdown(f"**Полное название:** {meta.get('source_name', 'Неизвестно')}")
@@ -1097,7 +1551,7 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
                 "mode": formality,
                 "agent_used": agent_mode is not None,
                 "agent_document": agent_mode,
-                "pinned_document": pinned_doc,
+                "pinned_documents": pinned_docs,
                 "sources": [s['source'] for s in sources_data],
                 "context_length_chars": len(context),
                 "history_length": len(st.session_state.messages)
@@ -1105,13 +1559,12 @@ if prompt_text := st.chat_input("Задайте вопрос по нормати
             log_interaction(log_data)
 
             # Обновляем якорь контекста
-            if st.session_state.get("pinned_document"):
+            if st.session_state.get("pinned_documents"):
                 pass
             elif agent_mode:
                 st.session_state.last_document = agent_mode
-                if not st.session_state.get("pinned_document"):
-                    st.session_state.pinned_document = agent_mode
-                    st.success(f"📌 Документ автоматически закреплён: {agent_mode}")
+                st.session_state.pinned_documents = [agent_mode]
+                st.success(f"📌 Документ автоматически закреплён: {agent_mode}")
             elif docs:
                 from collections import Counter
                 sources = [doc.metadata.get('source_id', '') for doc in docs]

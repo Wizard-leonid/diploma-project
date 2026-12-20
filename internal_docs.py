@@ -7,7 +7,7 @@ issuer_code="internal", чтобы их было видно в интерфей�
 от нормативных актов.
 
 Зачем отдельный модуль: логика вынесена из страницы Streamlit, поэтому её можно
-тестировать и переиспользовать, например из скрипта массовой загрузки.
+тестировать и переиспользовать, например для скрипта массовой загрузки.
 
 Порядок работы:
 1. store_upload() кладёт файл во временную папку internal_incoming.
@@ -63,7 +63,18 @@ DOC_TYPE_RULES = [
 DOC_TYPE_LABELS = {code: label for code, label, _ in DOC_TYPE_RULES}
 
 
-# ---------------------------------------------------------------- утилиты
+# Утилиты
+
+def document_file_path(document: dict) -> Path:
+    """Возвращает путь к файлу документа в legal_docs.
+
+    В реестре local_path абсолютный и помнит машину, где шёл сбор. После
+    переноса проекта или запуска в контейнере он указывает в никуда,
+    поэтому ищем файл по имени в текущем legal_docs.
+    """
+    name = Path(str(document.get("local_path") or "")).name
+    return LEGAL_DOCS_DIR / name
+
 
 def sha256_file(path: Path) -> str:
     """SHA-256 файла, чтение блоками, чтобы не держать в памяти большие PDF."""
@@ -102,15 +113,36 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
-# ---------------------------------------------------------------- реестр
+# Реестр
+
+def repair_internal_flags(data: dict) -> bool:
+    """Восстанавливает is_internal, если признак потерялся.
+
+    Текущие Go-парсеры сохраняют is_internal, но старые версии и ручные
+    правки могли его потерять. Признак восстанавливается по issuer_code.
+    Возвращает True, если реестр пришлось править.
+    """
+    changed = False
+    for doc in data.get("documents", []):
+        if doc.get("issuer_code") == INTERNAL_ISSUER_CODE and not doc.get("is_internal"):
+            doc["is_internal"] = True
+            changed = True
+    return changed
+
 
 def load_registry() -> dict:
-    """Читает metadata.json целиком. Отсутствующий файл считается пустым реестром."""
+    """Читает metadata.json целиком. Отсутствующий файл считается пустым реестром.
+
+    Потерянный признак внутреннего документа восстанавливается здесь же и
+    сразу сохраняется, чтобы починка не повторялась при каждом чтении.
+    """
     if not METADATA_FILE.exists():
         return {"documents": []}
     with open(METADATA_FILE, "r", encoding="utf-8") as handle:
         data = json.load(handle)
     data.setdefault("documents", [])
+    if repair_internal_flags(data):
+        _atomic_write_json(METADATA_FILE, data)
     return data
 
 
@@ -143,7 +175,7 @@ def get_internal_documents() -> list[dict]:
     return [doc for doc in load_registry()["documents"] if doc.get("is_internal")]
 
 
-# ---------------------------------------------------------------- разбор имени
+# Разбор имени файла
 
 def guess_doc_type(name: str) -> tuple[str, str]:
     """Тип документа по имени файла. Возвращает (код, подпись)."""
@@ -210,7 +242,7 @@ def build_source_id(doc_type_code: str, doc_number: str, doc_date: str,
     return candidate
 
 
-# ---------------------------------------------------------------- временные файлы
+# Временные файлы
 
 def store_upload(original_name: str, data: bytes) -> tuple[Path, bool]:
     """Кладёт загруженный файл во временную папку.
@@ -287,7 +319,7 @@ def read_text_preview(path: Path, limit: int = 1500) -> str:
     return ""
 
 
-# ---------------------------------------------------------------- запись
+# Запись
 
 def make_entry(*, source_id: str, short_name: str, source_name: str,
                doc_type: str, doc_number: str, doc_date: str,
@@ -403,13 +435,13 @@ def delete_internal_document(source_id: str, remove_file: bool = True) -> bool:
     _atomic_write_json(METADATA_FILE, registry)
 
     if remove_file:
-        local_path = Path(target.get("local_path") or "")
+        local_path = document_file_path(target)
         if local_path.is_file():
             local_path.unlink()
     return True
 
 
-# ---------------------------------------------------------------- статус индексации
+# Статус индексации
 
 def load_manifest() -> dict:
     """Манифест индексации, который пишет ingest.py после успешной сборки базы."""

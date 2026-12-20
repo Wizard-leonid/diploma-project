@@ -77,7 +77,7 @@ if not manifest_exists:
         "после первого запуска индексации."
     )
 
-# ---------------------------------------------------------------- загрузка
+# Загрузка
 
 st.divider()
 st.subheader("1. Загрузка файлов")
@@ -109,7 +109,7 @@ if uploaded_files:
     if new_files:
         st.success(f"Добавлено файлов: {new_files}. Заполните данные ниже.")
 
-# ---------------------------------------------------------------- метаданные
+# Метаданные
 
 st.divider()
 st.subheader("2. Оформление метаданных")
@@ -226,7 +226,7 @@ else:
                 registry.delete_pending(stored_path)
                 st.rerun()
 
-# ---------------------------------------------------------------- реестр
+# Реестр
 
 st.divider()
 st.subheader("3. Реестр внутренних документов")
@@ -236,7 +236,7 @@ if not internal_documents:
 else:
     for document in internal_documents:
         status = registry.index_status(document)
-        file_path = Path(document.get("local_path", ""))
+        file_path = registry.document_file_path(document)
         file_missing = not file_path.is_file()
 
         issuer_badge = badge("Внутренний документ", "🏢", INTERNAL_COLOR)
@@ -250,7 +250,7 @@ else:
         )
 
         if file_missing:
-            st.warning(f"Файл не найден на диске: {document.get('local_path')}")
+            st.warning(f"Файл не найден на диске: {file_path}")
 
         with st.expander("Подробности и удаление"):
             st.markdown(f"**Полное название:** {document.get('source_name', '')}")
@@ -260,7 +260,7 @@ else:
             st.markdown(
                 f"**Категории:** {', '.join(document.get('categories', [])) or 'нет'}"
             )
-            st.markdown(f"**Файл:** `{document.get('local_path', '')}`")
+            st.markdown(f"**Файл:** `{file_path}`")
             st.markdown(f"**Добавлен:** {document.get('last_checked', 'неизвестно')}")
 
             st.divider()
@@ -279,7 +279,7 @@ else:
                     st.success("Документ удалён.")
                     st.rerun()
 
-# ---------------------------------------------------------------- индексация
+# Индексация
 
 st.divider()
 st.subheader("4. Индексация")

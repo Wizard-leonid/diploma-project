@@ -8,15 +8,19 @@ import (
 )
 
 func runBinary(binPath string) error {
-	log.Printf("▶ Запуск: %s", binPath)
+	log.Printf("Запуск: %s", binPath)
 	cmd := exec.Command(binPath)
+	// Парсеры определяют каталоги относительно текущей директории,
+	// поэтому запуск выполняется из каталога docs_parser.
+	cmd.Dir = filepath.Dir(binPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
 
-// binaryDir возвращает директорию, в которой лежит сам бинарник.
-// Работает одинаково и при go run, и при запуске скомпилированного файла.
+// binaryDir возвращает каталог, в котором лежит собранный бинарник.
+// Запускать нужно именно собранный run-all: при go run файл оказывается
+// во временном каталоге, где рядом нет парсеров и ingest.py.
 func binaryDir() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -57,25 +61,25 @@ func main() {
 	log.Println("\n[1/4] Обработка документов ФСТЭК...")
 	fstecBin := filepath.Join(binDir, "fstec-parser")
 	if err := runBinary(fstecBin); err != nil {
-		log.Fatalf("⚠ Ошибка в fstec-parser: %v", err)
+		log.Fatalf("Ошибка в fstec-parser: %v", err)
 	}
-	log.Println("✓ Документы ФСТЭК успешно обработаны.")
+	log.Println("Документы ФСТЭК обработаны.")
 
 	// 2. Парсер ГОСТов
 	log.Println("\n[2/4] Обработка документов ГОСТ...")
 	gostBin := filepath.Join(binDir, "gost-parser")
 	if err := runBinary(gostBin); err != nil {
-		log.Fatalf("⚠ Ошибка в gost-parser: %v", err)
+		log.Fatalf("Ошибка в gost-parser: %v", err)
 	}
-	log.Println("✓ Документы ГОСТ успешно обработаны.")
+	log.Println("Документы ГОСТ обработаны.")
 
-	// 3. Парсер ФСБ
-	log.Println("\n[3/4] Обработка документов ФСБ...")
-	fsbBin := filepath.Join(binDir, "fsb-parser")
-	if err := runBinary(fsbBin); err != nil {
-		log.Fatalf("⚠ Ошибка в fsb-parser: %v", err)
+	// 3. Догрузка недостающих документов по внешнему списку
+	log.Println("\n[3/4] Догрузка недостающих документов...")
+	extraBin := filepath.Join(binDir, "extra-parser")
+	if err := runBinary(extraBin); err != nil {
+		log.Fatalf("Ошибка в extra-parser: %v", err)
 	}
-	log.Println("✓ Документы ФСБ успешно обработаны.")
+	log.Println("Недостающие документы обработаны.")
 
 	// 4. Python-скрипт ingest.py
 	log.Println("\n[4/4] Обновление векторной базы данных (ingest.py)...")
